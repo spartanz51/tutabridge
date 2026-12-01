@@ -646,7 +646,14 @@ fn encrypt_with_group_key(
         let plaintext = session_key
             .decrypt_data(&BASE64_STANDARD.decode(encoded).unwrap())
             .unwrap();
-        let aad = format!("attributeEncGK\x1f{prefix}{id}");
+        // As the TS client writes it since release 373: MailDetailsDraft.details
+        // (1297) is authenticated as MailDetailsBlob.details (1305).
+        let path = format!("{prefix}{id}");
+        let path = match path.strip_prefix("1297/") {
+            Some(rest) => format!("1305/{rest}"),
+            None => path,
+        };
+        let aad = format!("attributeEncIK\x1f{path}");
         let encrypted = aead.encrypt(subkeys, plaintext, aad.as_bytes()).unwrap();
         raw[&id] = serde_json::Value::String(BASE64_STANDARD.encode(encrypted));
     }
@@ -696,7 +703,11 @@ async fn aead_v2_inline_mail_needs_no_session_key_and_rejects_a_moved_value() {
         .unwrap()
         .session_key;
     let nonce = [0x22; 32];
-    let subkeys = AeadSubKeys::derive_from_group_key(&group_key, &nonce, "tutanota/97");
+    let subkeys = AeadSubKeys::derive_sub_keys_aead_with_instance_key_from_group_key(
+        &group_key,
+        &nonce,
+        "tutanota/97",
+    );
     let mut raw: serde_json::Value = serde_json::from_str(MAIL_JSON).unwrap();
     encrypt_with_group_key(
         &mut raw,
@@ -737,7 +748,11 @@ async fn aead_v2_draft_body_needs_no_mail_key_and_rejects_a_wrong_nonce() {
     let details = test_details();
     let mut raw = serve_draft(&session, &mut mail, &key, &details);
     let nonce = [0x22; 32];
-    let subkeys = AeadSubKeys::derive_from_group_key(&group_key, &nonce, "tutanota/1290");
+    let subkeys = AeadSubKeys::derive_sub_keys_aead_with_instance_key_from_group_key(
+        &group_key,
+        &nonce,
+        "tutanota/1298",
+    );
     encrypt_with_group_key(
         &mut raw,
         &MailDetailsDraft::type_ref(),
@@ -1424,7 +1439,11 @@ async fn bucket_attachments_decrypt_across_lists_with_aead_and_a_fresh_session()
     b.id.list_id = GeneratedId("other-files".into());
     b.raw[file_attribute(&first, "_id")] = serde_json::json!(["other-files", "b"]);
     let nonce = [0x45; 32];
-    let subkeys = AeadSubKeys::derive_from_group_key(&group, &nonce, "tutanota/13");
+    let subkeys = AeadSubKeys::derive_sub_keys_aead_with_instance_key_from_group_key(
+        &group,
+        &nonce,
+        "tutanota/13",
+    );
     encrypt_with_group_key(
         &mut b.raw,
         &TutanotaFile::type_ref(),

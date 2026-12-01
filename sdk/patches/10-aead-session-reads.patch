@@ -1,4 +1,4 @@
-From 19ce5e59d37806a4e376b6c73b21d06d89503963 Mon Sep 17 00:00:00 2001
+From ef99bb46ebe8ad7ba121cf17795ae3238b6bff6e Mon Sep 17 00:00:00 2001
 From: spartanz51 <5300987+spartanz51@users.noreply.github.com>
 Date: Thu, 24 Sep 2026 12:07:00 +0200
 Subject: [PATCH] [sdk] Decrypt AEAD attribute values encrypted with the
@@ -7,18 +7,20 @@ Subject: [PATCH] [sdk] Decrypt AEAD attribute values encrypted with the
 Values encrypted with the AEAD v3 scheme carry their cipher version; they
 are decrypted with the instance session key and the authenticated field
 context (attributeEncSK and the field path, aggregate ids included), as
-TS CryptoMapper does. CBC values keep their existing path. Tested
-against vectors produced by the TS client.
+TS CryptoMapper does. A MailDetailsDraft is keyed and authenticated as
+the MailDetailsBlob it becomes, as TS CanonicalId does since release
+373. CBC values keep their existing path. Tested against vectors
+produced by the TS client.
 ---
- .../rust/sdk/src/entities/entity_facade.rs    | 142 ++++++++++++--
- .../src/entities/entity_facade/decryption.rs  | 185 ++++++++++++++++++
- .../sdk/test_data/aead_attributes_ts.json     |  16 ++
- 3 files changed, 325 insertions(+), 18 deletions(-)
+ .../rust/sdk/src/entities/entity_facade.rs    | 142 ++++++++--
+ .../src/entities/entity_facade/decryption.rs  | 262 ++++++++++++++++++
+ .../sdk/test_data/aead_attributes_ts.json     |  26 ++
+ 3 files changed, 412 insertions(+), 18 deletions(-)
  create mode 100644 tuta-sdk/rust/sdk/src/entities/entity_facade/decryption.rs
  create mode 100644 tuta-sdk/rust/sdk/test_data/aead_attributes_ts.json
 
 diff --git a/tuta-sdk/rust/sdk/src/entities/entity_facade.rs b/tuta-sdk/rust/sdk/src/entities/entity_facade.rs
-index 55a715e7a6..d735acf692 100644
+index 55a715e7a6..3b17af7556 100644
 --- a/tuta-sdk/rust/sdk/src/entities/entity_facade.rs
 +++ b/tuta-sdk/rust/sdk/src/entities/entity_facade.rs
 @@ -1,3 +1,6 @@
@@ -134,7 +136,7 @@ index 55a715e7a6..d735acf692 100644
  	) -> Result<ParsedEntity, ApiCallError> {
 +		let decryptor = InstanceDecryptor::new(
 +			&resolved_session_key.session_key,
-+			format!("{}/{}", type_model.app, String::from(type_model.id)),
++			decryption::key_derivation_context(type_model.app, &String::from(type_model.id)),
 +			self.randomizer_facade.clone(),
 +		);
  		let mut mapped_decrypted =
@@ -265,16 +267,38 @@ index 55a715e7a6..d735acf692 100644
  }
 diff --git a/tuta-sdk/rust/sdk/src/entities/entity_facade/decryption.rs b/tuta-sdk/rust/sdk/src/entities/entity_facade/decryption.rs
 new file mode 100644
-index 0000000000..7350ca57e6
+index 0000000000..e45c79a369
 --- /dev/null
 +++ b/tuta-sdk/rust/sdk/src/entities/entity_facade/decryption.rs
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,262 @@
 +//! Attribute decryption follows the instance type and field paths used by CryptoMapper.
++use crate::metamodel::AppName;
 +use crate::ApiCallError;
 +use crypto_primitives::aead_facade::{AeadFacade, AeadSubKeys};
 +use crypto_primitives::key::GenericAesKey;
 +use crypto_primitives::randomizer_facade::RandomizerFacade;
++use std::borrow::Cow;
 +use std::cell::OnceCell;
++
++/// What the sub-keys of an instance are derived for, as TS makeKeyDerivationContext
++/// writes it. A MailDetailsDraft (1290) is encrypted as the MailDetailsBlob (1298) it
++/// becomes when the mail is sent, so the server can move its values as they are.
++pub(super) fn key_derivation_context(app: AppName, type_id: &str) -> String {
++	let type_id = match (app, type_id) {
++		(AppName::Tutanota, "1290") => "1298",
++		_ => type_id,
++	};
++	format!("{app}/{type_id}")
++}
++
++/// The field path as it is authenticated, TS canonicalAttributeId: for the same
++/// reason, MailDetailsDraft.details (1297) reads as MailDetailsBlob.details (1305).
++fn canonical_field_path<'p>(instance_type: &str, path: &'p str) -> Cow<'p, str> {
++	match path.strip_prefix("1297/") {
++		Some(rest) if instance_type.starts_with("tutanota/") => Cow::Owned(format!("1305/{rest}")),
++		_ => Cow::Borrowed(path),
++	}
++}
 +
 +#[derive(Debug, PartialEq, Eq)]
 +pub(crate) enum CipherVersion {
@@ -345,6 +369,7 @@ index 0000000000..7350ca57e6
 +				let path = field_path.ok_or_else(|| {
 +					ApiCallError::internal("Missing aggregate ID for AEAD field path".into())
 +				})?;
++				let path = canonical_field_path(&self.instance_type, path);
 +				let keys = self
 +					.session_subkeys
 +					.get_or_init(|| AeadSubKeys::derive_from_session_key(key, &self.instance_type));
@@ -401,9 +426,10 @@ index 0000000000..7350ca57e6
 +			let ciphertext = BASE64_STANDARD
 +				.decode(vector["ciphertext"].as_str().unwrap())
 +				.unwrap();
++			let type_id = vector["type"].as_u64().unwrap().to_string();
 +			let decryptor = InstanceDecryptor::new(
 +				&key,
-+				"tutanota/97".into(),
++				key_derivation_context(AppName::Tutanota, &type_id),
 +				RandomizerFacade::from_core(rand_core::OsRng),
 +			);
 +			assert_eq!(
@@ -428,6 +454,59 @@ index 0000000000..7350ca57e6
 +				.decrypt(&corrupt, vector["path"].as_str())
 +				.is_err());
 +		}
++	}
++
++	#[test]
++	fn a_draft_is_keyed_and_authenticated_as_the_blob_it_becomes() {
++		assert_eq!(
++			key_derivation_context(AppName::Tutanota, "1290"),
++			"tutanota/1298"
++		);
++		assert_eq!(
++			key_derivation_context(AppName::Tutanota, "97"),
++			"tutanota/97"
++		);
++		// Type and attribute ids are per app: the same numbers elsewhere stay.
++		assert_eq!(key_derivation_context(AppName::Sys, "1290"), "sys/1290");
++		assert_eq!(
++			canonical_field_path("tutanota/1298", "1297/id/1284/id/1274"),
++			"1305/id/1284/id/1274"
++		);
++		assert_eq!(canonical_field_path("tutanota/97", "105"), "105");
++		assert_eq!(canonical_field_path("tutanota/97", "11297/5"), "11297/5");
++		assert_eq!(canonical_field_path("tutanota/97", "3/1297/5"), "3/1297/5");
++		assert_eq!(canonical_field_path("sys/1290", "1297/5"), "1297/5");
++
++		let key = Aes256Key::from_bytes(&[0x11; 32]).unwrap();
++		let aead = AeadFacade::new(RandomizerFacade::from_core(rand_core::OsRng));
++		let blob_keys = AeadSubKeys::derive_from_session_key(&key, "tutanota/1298");
++		let ciphertext = aead
++			.encrypt(
++				&blob_keys,
++				b"body".to_vec(),
++				b"attributeEncSK\x1f1305/id/1284/id/1274",
++			)
++			.unwrap();
++		let key = GenericAesKey::Aes256(key);
++		let draft = InstanceDecryptor::new(
++			&key,
++			key_derivation_context(AppName::Tutanota, "1290"),
++			RandomizerFacade::from_core(rand_core::OsRng),
++		);
++		assert_eq!(
++			draft
++				.decrypt(&ciphertext, Some("1297/id/1284/id/1274"))
++				.unwrap(),
++			b"body"
++		);
++		let uncanonical = InstanceDecryptor::new(
++			&key,
++			"tutanota/1290".into(),
++			RandomizerFacade::from_core(rand_core::OsRng),
++		);
++		assert!(uncanonical
++			.decrypt(&ciphertext, Some("1297/id/1284/id/1274"))
++			.is_err());
 +	}
 +
 +	#[test]
@@ -456,23 +535,33 @@ index 0000000000..7350ca57e6
 +}
 diff --git a/tuta-sdk/rust/sdk/test_data/aead_attributes_ts.json b/tuta-sdk/rust/sdk/test_data/aead_attributes_ts.json
 new file mode 100644
-index 0000000000..7387354262
+index 0000000000..b1646b4d2c
 --- /dev/null
 +++ b/tuta-sdk/rust/sdk/test_data/aead_attributes_ts.json
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,26 @@
 +[
 +	{
 +		"version": 3,
++		"type": 97,
 +		"path": "105",
 +		"key": "ERERERERERERERERERERERERERERERERERERERERERE=",
-+		"ciphertext": "Ax9XnkOy/Fr0REYYdEspcH95XpiqzSbmz0wN6GBMGQwq/llvhsiMxrcwo1xvd5iplkQ4KJjBJop4alQRpxSW0kKd+G6rjdW0GgH/wNQ=",
++		"ciphertext": "AyvfRigKO3A0ziwiAdZdnb5ncb+zspDxPGw+znqFyeGkTb9eWjNRWfuzKiKk+FBZPmEC+qUhnbq6Re/pKmYfZZYRT4GxFgDSWKgYP0o=",
 +		"plaintext": "AEAD diagnostic: été ✓"
 +	},
 +	{
 +		"version": 3,
++		"type": 97,
 +		"path": "3/aggregateId/9/anotherCustomId/17",
 +		"key": "ERERERERERERERERERERERERERERERERERERERERERE=",
-+		"ciphertext": "A/wwsRFB4n0uhzYIjgSTARuk4MCL4g4XbbcGQnCqjsQQEnkKklZRKlhKcbJpWYMh3hDAsaZuNao/RHcRyC6DK6jiT9IZys8+DWYr9F4=",
++		"ciphertext": "A+v8mAkz4dkNEME2WMOeYJEnfSWElRamqyh4RNsjMeb6JLxc2bKstnKOpBUtIRZeCHfKJx5aA6Rza5TWDIFZUeaf7SdF9ldEKL+4iGg=",
++		"plaintext": "AEAD diagnostic: été ✓"
++	},
++	{
++		"version": 3,
++		"type": 1290,
++		"path": "1297/aggregateId/1284/bodyId/1274",
++		"key": "ERERERERERERERERERERERERERERERERERERERERERE=",
++		"ciphertext": "A+VktMWreD5/ZYyfAFTAWr/qLNvcDNv8++c9Uajvl5qOylTV/hHD08yLEFmXPFTf5iCsnerrFFXhzujWDEqJocQvTMP4yWFlWSaymV8=",
 +		"plaintext": "AEAD diagnostic: été ✓"
 +	}
 +]
