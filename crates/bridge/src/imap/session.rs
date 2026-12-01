@@ -527,6 +527,16 @@ impl ImapSession {
                     .map(|i| i + 1)
                     .unwrap_or(0);
 
+                let permanent_flags = if examine {
+                    "* OK [PERMANENTFLAGS ()] Read-only\r\n".to_string()
+                } else {
+                    "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] Limited\r\n".to_string()
+                };
+                let done = if examine {
+                    format!("{} OK [READ-ONLY] EXAMINE completed\r\n", tag)
+                } else {
+                    format!("{} OK [READ-WRITE] SELECT completed\r\n", tag)
+                };
                 let mut resp = vec![
                     format!("* {} EXISTS\r\n", count),
                     "* 0 RECENT\r\n".to_string(),
@@ -534,7 +544,7 @@ impl ImapSession {
                     // \Deleted lasts until EXPUNGE in this session only, but
                     // clients drop flags missing here, so EXPUNGE would find
                     // nothing marked.
-                    "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] Limited\r\n".to_string(),
+                    permanent_flags,
                     format!(
                         "* OK [UIDVALIDITY {}] UIDs valid\r\n",
                         self.store.uid_validity()
@@ -544,15 +554,20 @@ impl ImapSession {
                 if first_unseen > 0 {
                     resp.push(format!("* OK [UNSEEN {}] First unseen\r\n", first_unseen));
                 }
-                resp.push(format!("{} OK [READ-WRITE] SELECT completed\r\n", tag));
+                resp.push(done);
                 resp
             }
             Err(e) => {
                 log::error!("Failed to load mails for {}: {}", folder_name, e);
+                let done = if examine {
+                    format!("{} OK [READ-ONLY] EXAMINE completed\r\n", tag)
+                } else {
+                    format!("{} OK [READ-WRITE] SELECT completed\r\n", tag)
+                };
                 vec![
                     "* 0 EXISTS\r\n".to_string(),
                     "* 0 RECENT\r\n".to_string(),
-                    format!("{} OK [READ-WRITE] SELECT completed\r\n", tag),
+                    done,
                 ]
             }
         }
@@ -834,6 +849,9 @@ impl ImapSession {
         if self.state != State::Selected {
             return vec![format!("{} NO No mailbox selected\r\n", tag)];
         }
+        if self.examined {
+            return vec![format!("{} NO Mailbox is read-only\r\n", tag)];
+        }
 
         let args_upper = args.to_uppercase();
         let (seq_set, _) = parse_store_args(args);
@@ -905,7 +923,10 @@ impl ImapSession {
     /// no NO answer: clients take it as "left the mailbox" whatever happens,
     /// so a failed removal is logged and the mails stay where they are.
     async fn cmd_close(&mut self, tag: &str) -> Vec<String> {
-        if self.state == State::Selected && !self.examined {
+        if self.state != State::Selected {
+            return vec![format!("{} NO No mailbox selected\r\n", tag)];
+        }
+        if !self.examined {
             if let Err(e) = self.expunge_deleted(None).await {
                 log::warn!("CLOSE could not remove deleted mails: {e}");
             }
@@ -1045,6 +1066,9 @@ impl ImapSession {
         if self.state != State::Selected {
             return vec![format!("{} NO No mailbox selected\r\n", tag)];
         }
+        if self.examined {
+            return vec![format!("{} NO Mailbox is read-only\r\n", tag)];
+        }
 
         let (seq_set, rest) = args.trim().split_once(' ').unwrap_or((args.trim(), ""));
         let (raw_name, _) = parse_imap_token(rest.trim());
@@ -1110,7 +1134,7 @@ impl ImapSession {
     /// delete with UID COPY to Trash, flag \Deleted, UID EXPUNGE, and that
     /// expunge is what sends the mail to Trash. Refused from Trash and Spam,
     /// where an expunge deletes for good and the mail would be lost.
-    async fn cmd_copy(&mut self, tag: &str, args: &str, uid_mode: bool) -> Vec<String> {
+    async fn cmd_copy(&self, tag: &str, args: &str, uid_mode: bool) -> Vec<String> {
         if self.state != State::Selected {
             return vec![format!("{} NO No mailbox selected\r\n", tag)];
         }
@@ -1126,7 +1150,7 @@ impl ImapSession {
             .selected_folder
             .as_ref()
             .is_some_and(|f| matches!(f.kind, MailSetKind::Trash | MailSetKind::Spam));
-        if uid_mode && to_trash && !from_bin {
+        if uid_mode && to_trash && !from_bin && !self.examined {
             if !is_sequence_set(set) {
                 return vec![format!("{} BAD UID COPY needs a valid UID set\r\n", tag)];
             }
@@ -1195,9 +1219,17 @@ impl ImapSession {
                 let s = parse_seq_num(start, max);
                 let e = parse_seq_num(end, max);
                 let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
-                for n in lo..=hi {
-                    if let Some(idx) = self.seq_to_index(n, uid_mode) {
-                        result.push(idx);
+                if uid_mode {
+                    for (idx, mail) in self.mails.iter().enumerate() {
+                        if mail.uid >= lo && mail.uid <= hi {
+                            result.push(idx);
+                        }
+                    }
+                } else {
+                    let lo = lo.max(1);
+                    let hi = hi.min(self.mails.len() as u32);
+                    for n in lo..=hi {
+                        result.push((n - 1) as usize);
                     }
                 }
             } else {
@@ -5016,17 +5048,25 @@ pub(crate) mod tests {
         assert!(backend.moved.lock().unwrap().is_empty());
     }
 
-    /// After EXAMINE nothing goes: EXPUNGE and UID EXPUNGE answer NO.
+    /// After EXAMINE the mailbox is read-only: EXAMINE reports [READ-ONLY],
+    /// and STORE, MOVE, EXPUNGE, UID EXPUNGE, and UID COPY to Trash are refused.
     #[tokio::test]
     async fn an_examined_mailbox_expunges_nothing() {
         let backend = Arc::new(MockBackend::new());
         let mut session = inbox_and_trash(backend.clone()).await;
-        let mails = session.store.get_folder("inbox").await;
-        session.store.set_folder("trash", mails).await;
-        session.handle_command("a EXAMINE Trash").await;
-        session
+        let r = session.handle_command("a EXAMINE INBOX").await;
+        assert!(
+            r.iter().any(|l| l.contains("[PERMANENTFLAGS ()]")),
+            "got {r:?}"
+        );
+        assert_eq!(r.last().unwrap(), "a OK [READ-ONLY] EXAMINE completed\r\n");
+
+        let r = session
             .handle_command("b UID STORE 2 +FLAGS (\\Deleted)")
             .await;
+        assert_eq!(r, vec!["b NO Mailbox is read-only\r\n"]);
+        let r = session.handle_command("b2 UID MOVE 2 Trash").await;
+        assert_eq!(r, vec!["b2 NO Mailbox is read-only\r\n"]);
         let r = session.handle_command("c UID EXPUNGE 2").await;
         assert_eq!(r, vec!["c NO Mailbox is read-only\r\n"]);
         let r = session.handle_command("d EXPUNGE").await;
@@ -5034,6 +5074,7 @@ pub(crate) mod tests {
         let r = session.handle_command("e UID COPY 2 Trash").await;
         assert!(r[0].starts_with("e NO [CANNOT]"), "{r:?}");
         assert!(backend.deleted.lock().unwrap().is_empty());
+        assert!(backend.trashed.lock().unwrap().is_empty());
         assert!(backend.moved.lock().unwrap().is_empty());
         assert_eq!(session.mails.len(), 3);
     }
@@ -5129,13 +5170,17 @@ pub(crate) mod tests {
     }
 
     /// CLOSE removes the flagged mails without a word (RFC 3501 6.4.2), but
-    /// not after EXAMINE, which is read-only.
+    /// not after EXAMINE, and is refused when no mailbox is selected.
     #[tokio::test]
     async fn close_removes_flagged_mails_unless_examined() {
         let backend = Arc::new(MockBackend::new());
         let mut session = inbox_and_trash(backend.clone()).await;
+        let r = session.handle_command("a CLOSE").await;
+        assert!(r[0].starts_with("a NO"), "{r:?}");
+        assert_eq!(session.state, State::Authenticated);
+
         session.handle_command("b EXAMINE INBOX").await;
-        session.handle_command("c STORE 1 +FLAGS (\\Deleted)").await;
+        session.mails[0].deleted = true;
         let r = session.handle_command("d CLOSE").await;
         assert_eq!(r, vec!["d OK CLOSE completed\r\n"]);
         assert!(backend.trashed.lock().unwrap().is_empty());
@@ -5156,6 +5201,32 @@ pub(crate) mod tests {
         assert_eq!(r, vec!["j OK CLOSE completed\r\n"]);
         assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m2"]);
         assert_eq!(session.state, State::Authenticated);
+    }
+
+    /// CLOSE before authentication must not advance the session state.
+    #[tokio::test]
+    async fn close_before_login_does_not_authenticate() {
+        let store = MailStore::new();
+        let backend = Arc::new(MockBackend::new());
+        let mut session = ImapSession::new(store, backend, Some("secret".into()), None);
+        let r = session.handle_command("a CLOSE").await;
+        assert!(r[0].starts_with("a NO"), "{r:?}");
+        assert_eq!(session.state, State::NotAuthenticated);
+    }
+
+    /// Wide UID ranges like `1:4294967295` match in linear time over the
+    /// mailbox instead of iterating up to u32::MAX.
+    #[tokio::test]
+    async fn wide_uid_range_resolves_without_hanging() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        session.handle_command("a SELECT INBOX").await;
+        session
+            .handle_command("b UID STORE 2 +FLAGS (\\Deleted)")
+            .await;
+        let r = session.handle_command("c UID EXPUNGE 1:4294967295").await;
+        assert_eq!(r, vec!["* 2 EXPUNGE\r\n", "c OK UID EXPUNGE completed\r\n"]);
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m2"]);
     }
 
     /// UNSELECT leaves the mailbox and keeps the flagged mails.
