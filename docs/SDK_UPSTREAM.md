@@ -33,7 +33,7 @@ Tuta, possibly revisited later).
 |---|---|---|---|
 | 01 optional empty | Treat an empty optional encrypted value as null | merged in 373, #11640 | Part of the official SDK since `tutanota-release-373.261126.0`; the patch was deleted with that bump. |
 | 02 normalize address | Normalize the mail address in create_session | planned | Bug fix, TS `LoginFacade` parity. |
-| 03 account KDF | Derive the passphrase key with the account's KDF | planned | Bug fix: a Bcrypt account got a wrong verifier, and a panic in the KDF helper. |
+| 03 account KDF | Use the account KDF when creating a session | open #11692 | Bug fix: a Bcrypt account got a wrong verifier, and a panic in the KDF helper. |
 | 04 load multiple | Load list elements by id in batches | planned | Same scope as declined #10854; only as a hand-written resubmission. |
 | 05 blob downloads | | internal | Same area as declined #10870. An upstream version would follow TS, where blob elements load through `loadMultiple`. |
 | 06 blob elements | | internal | Same. |
