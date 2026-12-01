@@ -577,17 +577,23 @@ impl TutaSession {
             let owner_enc_file_sk =
                 mail_group_key.encrypt_key(file_sk, InitializationVector::generate(randomizer));
 
+            // The name and type go encrypted with the file's own key, in the
+            // fields Tuta deprecated in release 373. Its replacement, `file`,
+            // takes them in clear and needs each nested type encrypted with
+            // the key it carries, which the SDK cannot do: it encrypts a
+            // whole request with one key.
             let new_draft = NewDraftAttachment {
                 _id: Some(random_custom_id(randomizer)),
-                encFileName: enc_file_name,
-                encMimeType: enc_mime_type,
+                encFileName: Some(enc_file_name),
+                encMimeType: Some(enc_mime_type),
                 encCid: None,
                 referenceTokens: tokens,
+                file: None,
             };
             drafts.push(DraftAttachment {
                 _id: Some(random_custom_id(randomizer)),
-                ownerEncFileSessionKey: owner_enc_file_sk,
-                ownerKeyVersion: mail_group_key_version as i64,
+                ownerEncFileSessionKey: Some(owner_enc_file_sk),
+                ownerKeyVersion: Some(mail_group_key_version as i64),
                 newFile: Some(new_draft),
                 existingFile: None,
             });
@@ -819,8 +825,8 @@ impl TutaSession {
             _format: 0,
             previousMessageId: previous_message_id,
             conversationType: conversation_type,
-            ownerEncSessionKey: owner_enc_session_key,
-            ownerKeyVersion: owner_key_version,
+            ownerEncSessionKey: Some(owner_enc_session_key),
+            ownerKeyVersion: Some(owner_key_version),
             draftData: draft_data,
             _errors: Default::default(),
         };
@@ -1625,9 +1631,14 @@ fn build_draft_recipients(recipients: &[(String, String)]) -> Vec<DraftRecipient
 
 /// Build the `DraftData` for a draft creation from a parsed SMTP message.
 ///
-/// Mirrors the web client: the body goes into both `bodyText` and
-/// `compressedBodyText`, and empty sender/recipient names fall back to the
-/// address (an empty name makes `SendDraftService` fail).
+/// Mirrors the web client up to release 362: the body goes into both
+/// `bodyText` and `compressedBodyText`, and empty sender/recipient names fall
+/// back to the address (an empty name makes `SendDraftService` fail).
+///
+/// Release 373 deprecates every field filled here for `mail` and
+/// `mailDetailsBlob`, which hold the same data as it will be stored. They
+/// stay empty for the reason given in `build_added_attachments`: the server
+/// still reads the fields below, which is what clients before 373 send.
 ///
 /// A plaintext submission is stored as the reversible encoding of its raw
 /// SMTP bytes, never the `<pre>` rendering — see [`plaintext_to_tuta_html`].
@@ -1642,16 +1653,16 @@ fn build_draft_data(
     };
     DraftData {
         _id: None,
-        subject: msg.subject.clone(),
-        bodyText: body.clone(),
-        senderMailAddress: sender_email.to_string(),
-        senderName: if msg.from_name.is_empty() {
+        subject: Some(msg.subject.clone()),
+        bodyText: Some(body.clone()),
+        senderMailAddress: Some(sender_email.to_string()),
+        senderName: Some(if msg.from_name.is_empty() {
             sender_email.to_string()
         } else {
             msg.from_name.clone()
-        },
-        confidential: false,
-        method: 0,
+        }),
+        confidential: Some(false),
+        method: Some(0),
         compressedBodyText: Some(body),
         toRecipients: build_draft_recipients(&msg.to),
         ccRecipients: build_draft_recipients(&msg.cc),
@@ -1664,6 +1675,8 @@ fn build_draft_data(
         // official client's Reply button falls through to the sender. See
         // `send_mail_impl`, which warns instead of pretending it worked.
         replyTos: vec![],
+        mail: None,
+        mailDetailsBlob: None,
         _errors: Default::default(),
     }
 }
@@ -1928,10 +1941,12 @@ mod send_tests {
     #[test]
     fn draft_data_puts_body_in_both_fields() {
         let d = build_draft_data(&sample_msg(), "me@tuta.io", vec![]);
-        assert_eq!(d.bodyText, "<p>hello</p>");
+        assert_eq!(d.bodyText.as_deref(), Some("<p>hello</p>"));
         assert_eq!(d.compressedBodyText.as_deref(), Some("<p>hello</p>"));
-        assert!(!d.confidential);
-        assert_eq!(d.method, 0);
+        assert_eq!(d.confidential, Some(false));
+        assert_eq!(d.method, Some(0));
+        // The 373 replacements stay empty: see `build_draft_data`.
+        assert!(d.mail.is_none() && d.mailDetailsBlob.is_none());
     }
 
     #[test]
@@ -1945,8 +1960,11 @@ mod send_tests {
         msg.body_text = Some("read </dev/null\r\na && b\n".to_string());
         msg.body_html = "<pre>ignored</pre>".to_string();
         let d = build_draft_data(&msg, "me@tuta.io", vec![]);
-        assert_eq!(d.bodyText, "read &lt;/dev/null<br>a &amp;&amp; b<br>");
-        assert_eq!(d.compressedBodyText.as_deref(), Some(d.bodyText.as_str()));
+        assert_eq!(
+            d.bodyText.as_deref(),
+            Some("read &lt;/dev/null<br>a &amp;&amp; b<br>")
+        );
+        assert_eq!(d.compressedBodyText, d.bodyText);
     }
 
     #[test]
@@ -1997,7 +2015,7 @@ mod send_tests {
         let mut msg = sample_msg();
         msg.from_address = "paul@scarrone.co".to_string();
         let d = build_draft_data(&msg, "me@tuta.io", vec![]);
-        assert_eq!(d.senderMailAddress, "me@tuta.io");
+        assert_eq!(d.senderMailAddress.as_deref(), Some("me@tuta.io"));
     }
 
     #[test]
@@ -2005,13 +2023,13 @@ mod send_tests {
         let mut msg = sample_msg();
         msg.from_name = String::new();
         let d = build_draft_data(&msg, "me@tuta.io", vec![]);
-        assert_eq!(d.senderName, "me@tuta.io");
+        assert_eq!(d.senderName.as_deref(), Some("me@tuta.io"));
     }
 
     #[test]
     fn draft_data_keeps_non_empty_sender_name() {
         let d = build_draft_data(&sample_msg(), "me@tuta.io", vec![]);
-        assert_eq!(d.senderName, "Me");
+        assert_eq!(d.senderName.as_deref(), Some("Me"));
     }
 
     #[test]
