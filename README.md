@@ -288,6 +288,48 @@ starts, so a bridge started without a terminal needs a cached passphrase or a
 graphical pinentry. Log in once after setting it; an existing keychain session
 is not moved.
 
+### Threading replies
+
+A reply threads when its `In-Reply-To` names a mail the bridge sent, served
+over IMAP, or holds within the `sync_limit` window. Anything else, such as a
+reply to your own mail sent more than an hour ago, goes out as a new thread. If
+that is worse than not sending, as when answering a mailing list with
+`git send-email`, the bridge can refuse such a reply instead:
+
+```toml
+strict_threading = true
+```
+
+This only refuses sending: a draft saved over IMAP is kept either way.
+
+### Reading the bridge password from authinfo
+
+If your mail client already keeps its logins in an `authinfo` or `netrc`
+file (such as Emacs Gnus / `auth-source`), the bridge can read its local
+password from there instead of duplicating it in `config.toml`:
+
+```toml
+authinfo_path = "~/.authinfo.gpg"
+```
+
+The bridge uses the `password` of the first entry for `127.0.0.1`,
+`localhost`, `::1`, or a `default` entry (which matches any host) whose
+`login` is your address and whose `port` / `protocol` (if given) matches
+the IMAP or SMTP service (numeric port or `imap` / `imaps` / `smtp` /
+`smtps`):
+
+```
+machine 127.0.0.1 port 1143 login you@tuta.io password <bridge password>
+machine 127.0.0.1 port 1025 login you@tuta.io password <bridge password>
+```
+
+A `.gpg` file is decrypted on demand with `gpg`, so as with `pass`,
+`gpg-agent` must be able to decrypt it when the bridge starts. The bridge
+only reads the file and never copies the password into `config.toml`.
+Without a matching entry, `config.toml`'s `bridge_password` is used;
+with one, change the password in the authinfo file rather than
+regenerating it in the GUI.
+
 ---
 
 ## Testing

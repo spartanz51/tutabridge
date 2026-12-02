@@ -6,8 +6,8 @@ use log::{debug, info, warn};
 use tokio::sync::{watch, RwLock};
 use tutasdk::entities::generated::tutanota::{Mail, MailDetails, TutanotaFile};
 
-use crate::mail::{extract_body_text, mail_to_rfc2822, strip_html};
-use crate::store::{LocalStore, MailMetadata};
+use crate::mail::{extract_body_text, header_message_id, mail_to_rfc2822, strip_html};
+use crate::store::{LocalStore, MailMetadata, FTS_BACKFILL_MARKER, FULL_METADATA_MARKER};
 use crate::tuta::{FolderInfo, MailBackend};
 
 const INTER_REQUEST_DELAY: Duration = Duration::from_millis(150);
@@ -37,9 +37,35 @@ pub struct StoredMail {
     pub attachments_pending: bool,
 }
 
+/// One folder as IMAP sees it: its mails and the UID the next one will get.
+/// Both sit behind the same lock, so `UIDNEXT` is never announced ahead of
+/// the mails that justify it.
+#[derive(Default)]
+struct FolderState {
+    mails: Vec<StoredMail>,
+    /// Never lowered: deleting the highest-UID mail leaves it where it was.
+    uid_next: u32,
+}
+
+impl FolderState {
+    /// Raise `uid_next` to at least `floor` and above every mail held.
+    fn raise_uid_next(&mut self, floor: u32) {
+        let past_mails = self
+            .mails
+            .iter()
+            .map(|m| m.uid)
+            .max()
+            .map_or(1, |uid| uid.saturating_add(1));
+        self.uid_next = self.uid_next.max(floor).max(past_mails);
+    }
+}
+
 pub struct MailStore {
-    /// folder id → mails in that folder.
-    folders: RwLock<HashMap<String, Vec<StoredMail>>>,
+    /// folder id → mails in that folder and its next UID.
+    folders: RwLock<HashMap<String, FolderState>>,
+    /// `UIDVALIDITY` of every mailbox, from the disk cache (see
+    /// [`LocalStore::uid_validity`]).
+    uid_validity: std::sync::atomic::AtomicU32,
     /// The folder list (system + custom), for IMAP enumeration.
     folder_list: RwLock<Vec<FolderInfo>>,
     /// Bumped on list-membership changes (mail added/removed, folder list).
@@ -64,6 +90,7 @@ impl MailStore {
         let (details_tx, _) = watch::channel(0u64);
         Arc::new(Self {
             folders: RwLock::new(HashMap::new()),
+            uid_validity: std::sync::atomic::AtomicU32::new(1),
             folder_list: RwLock::new(Vec::new()),
             generation: tx,
             details_generation: details_tx,
@@ -104,6 +131,18 @@ impl MailStore {
         map.insert(element_id.to_string(), now + BODY_FETCH_COOLDOWN);
     }
 
+    /// The `UIDVALIDITY` IMAP sessions announce. 1 until the disk cache says
+    /// otherwise.
+    pub fn uid_validity(&self) -> u32 {
+        self.uid_validity.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set once at startup, before any IMAP client is served.
+    pub fn set_uid_validity(&self, uid_validity: u32) {
+        self.uid_validity
+            .store(uid_validity, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.generation.subscribe()
     }
@@ -116,7 +155,12 @@ impl MailStore {
     }
 
     pub async fn total_mail_count(&self) -> usize {
-        self.folders.read().await.values().map(|v| v.len()).sum()
+        self.folders
+            .read()
+            .await
+            .values()
+            .map(|f| f.mails.len())
+            .sum()
     }
 
     pub async fn folder_count(&self, folder_id: &str) -> usize {
@@ -124,7 +168,7 @@ impl MailStore {
             .read()
             .await
             .get(folder_id)
-            .map(|v| v.len())
+            .map(|f| f.mails.len())
             .unwrap_or(0)
     }
 
@@ -133,15 +177,23 @@ impl MailStore {
             .read()
             .await
             .get(folder_id)
-            .cloned()
+            .map(|f| f.mails.clone())
             .unwrap_or_default()
+    }
+
+    /// A folder's mails and its `UIDNEXT`, read together.
+    pub async fn folder_with_uid_next(&self, folder_id: &str) -> (Vec<StoredMail>, u32) {
+        match self.folders.read().await.get(folder_id) {
+            Some(f) => (f.mails.clone(), f.uid_next.max(1)),
+            None => (Vec::new(), 1),
+        }
     }
 
     /// The current version of one mail in one folder, without cloning the
     /// folder. `None` when it is no longer there (moved, sent or deleted).
     pub async fn mail_in_folder(&self, folder_id: &str, element_id: &str) -> Option<StoredMail> {
-        self.folders.read().await.get(folder_id).and_then(|mails| {
-            mails
+        self.folders.read().await.get(folder_id).and_then(|f| {
+            f.mails
                 .iter()
                 .find(|m| {
                     m.mail
@@ -180,12 +232,39 @@ impl MailStore {
         self.bump_generation();
     }
 
+    /// Replace a folder's mails. Its `UIDNEXT` rises with them and keeps
+    /// whatever it had already reached.
     pub(crate) async fn set_folder(&self, folder_id: &str, mails: Vec<StoredMail>) {
+        self.set_folder_with_uid_next(folder_id, mails, 1).await;
+    }
+
+    /// Replace a folder's mails and raise its `UIDNEXT` to at least
+    /// `uid_next`, the counter the disk cache allocates from. That counter is
+    /// what remembers a UID once its mail is gone.
+    pub(crate) async fn set_folder_with_uid_next(
+        &self,
+        folder_id: &str,
+        mails: Vec<StoredMail>,
+        uid_next: u32,
+    ) {
+        let mut folders = self.folders.write().await;
+        let folder = folders.entry(folder_id.to_string()).or_default();
+        folder.mails = mails;
+        folder.raise_uid_next(uid_next);
+        drop(folders);
+        self.bump_generation();
+    }
+
+    /// Raise a folder's `UIDNEXT` to at least `uid_next` without touching its
+    /// mails, so a folder that is listed but not loaded yet already announces
+    /// the right value.
+    pub(crate) async fn raise_uid_next(&self, folder_id: &str, uid_next: u32) {
         self.folders
             .write()
             .await
-            .insert(folder_id.to_string(), mails);
-        self.bump_generation();
+            .entry(folder_id.to_string())
+            .or_default()
+            .raise_uid_next(uid_next);
     }
 
     /// Refresh an existing mail's metadata in every folder that holds it
@@ -196,8 +275,8 @@ impl MailStore {
         };
         let mut folders = self.folders.write().await;
         let mut changed = false;
-        for mails in folders.values_mut() {
-            if let Some(m) = mails.iter_mut().find(|m| {
+        for folder in folders.values_mut() {
+            if let Some(m) = folder.mails.iter_mut().find(|m| {
                 m.mail
                     ._id
                     .as_ref()
@@ -221,8 +300,8 @@ impl MailStore {
     /// same mail just hopped between two cached folders, no REST round-trip.
     pub async fn find_mail_anywhere(&self, element_id: &str) -> Option<(String, StoredMail)> {
         let folders = self.folders.read().await;
-        for (fid, mails) in folders.iter() {
-            for m in mails {
+        for (fid, folder) in folders.iter() {
+            for m in &folder.mails {
                 if m.mail
                     ._id
                     .as_ref()
@@ -241,8 +320,8 @@ impl MailStore {
     /// per-folder removal to decide whether the cached `.eml` can go.
     pub async fn is_mail_anywhere(&self, element_id: &str) -> bool {
         let folders = self.folders.read().await;
-        folders.values().any(|mails| {
-            mails.iter().any(|m| {
+        folders.values().any(|folder| {
+            folder.mails.iter().any(|m| {
                 m.mail
                     ._id
                     .as_ref()
@@ -258,9 +337,10 @@ impl MailStore {
     /// folder if we are reprocessing an event).
     pub async fn remove_mail_from_folder(&self, folder_id: &str, element_id: &str) -> bool {
         let mut folders = self.folders.write().await;
-        let Some(mails) = folders.get_mut(folder_id) else {
+        let Some(folder) = folders.get_mut(folder_id) else {
             return false;
         };
+        let mails = &mut folder.mails;
         let before = mails.len();
         mails.retain(|m| {
             m.mail
@@ -286,7 +366,8 @@ impl MailStore {
             return;
         };
         let mut folders = self.folders.write().await;
-        let entries = folders.entry(folder_id.to_string()).or_default();
+        let folder = folders.entry(folder_id.to_string()).or_default();
+        let entries = &mut folder.mails;
         if let Some(slot) = entries.iter_mut().find(|m| {
             m.mail
                 ._id
@@ -299,6 +380,7 @@ impl MailStore {
         } else {
             entries.push(mail);
         }
+        folder.raise_uid_next(1);
         drop(folders);
         self.bump_generation();
     }
@@ -331,7 +413,8 @@ impl MailStore {
     pub async fn remove_mail_everywhere(&self, element_id: &str) {
         let mut folders = self.folders.write().await;
         let mut changed = false;
-        for mails in folders.values_mut() {
+        for folder in folders.values_mut() {
+            let mails = &mut folder.mails;
             let before = mails.len();
             mails.retain(|m| {
                 m.mail
@@ -360,7 +443,7 @@ impl MailStore {
     ) {
         let mut folders = self.folders.write().await;
         if let Some(folder) = folders.get_mut(folder_id) {
-            if let Some(m) = folder.iter_mut().find(|m| {
+            if let Some(m) = folder.mails.iter_mut().find(|m| {
                 m.mail
                     ._id
                     .as_ref()
@@ -430,7 +513,7 @@ pub async fn run_syncer(
             Vec::new()
         }
     };
-    store.set_folder_list(folders.clone()).await;
+    publish_folder_list(&store, &local_store, folders.clone()).await;
 
     // Phase 0: load cached mails from the local store into memory.
     for folder in &folders {
@@ -451,7 +534,6 @@ pub async fn run_syncer(
     //     under the old `sync_limit`-truncated model up to a complete mailbox.
     // After it runs once, the event bus keeps the list current; we don't
     // re-list every launch (the metadata is persisted + loaded in Phase 0).
-    const FULL_METADATA_MARKER: &str = "full_metadata_synced_v1";
     let needs_bootstrap = match local_store.load_event_bus_state() {
         Ok(s) => s.is_empty(),
         Err(e) => {
@@ -497,11 +579,11 @@ pub async fn run_syncer(
     // overwritten. Nothing below replaces a folder.
     let _ = startup_done.send(true);
 
-    // One-time backfill of the full-text body index from bodies that were
-    // already cached (downloaded before the index existed). Bodies fetched from
-    // here on are indexed inline by `prefetch_details`, so this only ever runs
-    // once per install.
-    const FTS_BACKFILL_MARKER: &str = "body_fts_indexed_v1";
+    // Backfill of the full-text body index from the bodies already on disk:
+    // those downloaded before the index existed, and every readable one after
+    // a rebuild of the cache tables, which drops the index and keeps the
+    // files. Bodies `prefetch_details` downloads from here on are indexed as
+    // they arrive.
     if local_store.get_meta(FTS_BACKFILL_MARKER).is_none() && !folders.is_empty() {
         info!("Backfilling full-text body index from cached messages…");
         let mut indexed = 0usize;
@@ -524,9 +606,16 @@ pub async fn run_syncer(
                     let mut ok = true;
                     match ls.load_folder_metadata(&fid) {
                         Ok(metas) => {
-                            for meta in metas.iter().filter(|m| m.has_details) {
+                            // Every row, not only those flagged `has_details`:
+                            // the flag is reset by a rebuild and by a move,
+                            // the file on disk is what says a body is there.
+                            let mut unflagged = Vec::new();
+                            for meta in &metas {
                                 match ls.read_eml(&meta.element_id) {
                                     Ok(Some(rfc)) => {
+                                        if !meta.has_details {
+                                            unflagged.push(meta.element_id.as_str());
+                                        }
                                         let text = extract_body_text(&rfc);
                                         if let Err(e) = ls.index_body(&meta.element_id, &text) {
                                             warn!(
@@ -539,6 +628,15 @@ pub async fn run_syncer(
                                         }
                                     }
                                     Ok(None) => {}
+                                    // A file that does not decrypt will not
+                                    // next time either: skip it, or the
+                                    // backfill would start over at every launch.
+                                    Err(e @ crate::store::StoreError::Crypto(_)) => {
+                                        warn!(
+                                            "FTS backfill: unreadable body {}: {e}",
+                                            meta.element_id
+                                        );
+                                    }
                                     Err(e) => {
                                         warn!(
                                             "FTS backfill read failed for {}: {e}",
@@ -547,6 +645,12 @@ pub async fn run_syncer(
                                         ok = false;
                                     }
                                 }
+                            }
+                            // Put the flag back in one go. Left to the next
+                            // cache load, it is repaired one write per mail
+                            // before the folder shows up.
+                            if let Err(e) = ls.mark_has_details_batch(&unflagged) {
+                                warn!("FTS backfill: could not flag bodies of {fpath}: {e}");
                             }
                         }
                         Err(e) => {
@@ -567,13 +671,20 @@ pub async fn run_syncer(
             }
         }
         // Only mark done if nothing errored, so a partial run retries next boot.
-        if all_ok {
+        // And only once every folder is listed: a body is found through its
+        // mail's row, so a folder that could not be listed has had none of
+        // its bodies indexed yet.
+        let mail_list_complete = local_store.get_meta(FULL_METADATA_MARKER).is_some();
+        if all_ok && mail_list_complete {
             if let Err(e) = local_store.set_meta(FTS_BACKFILL_MARKER, "1") {
                 warn!("Could not persist FTS backfill marker: {e}");
             }
         }
         info!("Full-text body index backfill complete ({indexed} messages)");
     }
+
+    // Same one-time shape as the block above, for the Message-ID index.
+    backfill_message_ids(&store, &local_store, &*backend, sync_limit, &shutdown).await;
 
     // From here on the syncer only owns the slow body prefetch (capped at
     // `sync_limit` — the body-prefetch depth). Folder / new-mail refresh is
@@ -587,6 +698,96 @@ pub async fn run_syncer(
     )
     .await;
     info!("Mail syncer shutting down");
+}
+
+/// Marker for the one-time Message-ID backfill (see `backfill_message_ids`).
+const MESSAGE_ID_BACKFILL_MARKER: &str = "message_ids_backfilled_v1";
+
+/// Record the `Message-ID` of mail that was already cached before the index
+/// existed.
+///
+/// `prefetch_details` indexes every mail it fetches, but it skips anything
+/// already complete on disk — so on an existing install the index starts
+/// empty and stays empty, and a reply to any mail the user already has cannot
+/// be threaded. The id is not recoverable locally: the cached `.eml` carries
+/// the id this bridge mints for IMAP, not the one the sender set. Only
+/// `MailDetails.headers` holds the original, so this pass re-fetches details
+/// for the cached mails it has not resolved yet.
+///
+/// Runs once, inline, after the startup sync has already opened the IMAP and
+/// SMTP listeners. It costs one request per unresolved mail, bounded by the
+/// same body-prefetch window the rest of the syncer uses, and it only delays
+/// body prefetch, never mail delivery.
+pub(crate) async fn backfill_message_ids(
+    store: &MailStore,
+    local_store: &LocalStore,
+    backend: &dyn MailBackend,
+    body_prefetch_limit: usize,
+    shutdown: &watch::Receiver<bool>,
+) {
+    if local_store.get_meta(MESSAGE_ID_BACKFILL_MARKER).is_some() {
+        return;
+    }
+    let known = local_store.indexed_element_ids();
+    let (mut found, mut fetched, mut all_ok) = (0usize, 0usize, true);
+    info!("Backfilling the Message-ID index from cached messages\u{2026}");
+    for folder in store.list_folders().await {
+        if *shutdown.borrow() {
+            return;
+        }
+        // The same newest-first window the body prefetch covers.
+        let batch = prefetch_window(store.get_folder(&folder.id).await, body_prefetch_limit);
+        for stored in &batch {
+            if *shutdown.borrow() {
+                return;
+            }
+            let mail = &stored.mail;
+            let Some(id) = &mail._id else { continue };
+            let eid = id.element_id.to_string();
+            // Only mail cached complete: prefetch indexes the rest when it
+            // downloads them, so fetching them here would fetch them twice.
+            let cached = stored.body_loaded || local_store.has_eml(&eid);
+            if !cached || known.contains(&eid) {
+                continue;
+            }
+            tokio::time::sleep(INTER_REQUEST_DELAY).await;
+            fetched += 1;
+            let details = match retry(|| backend.load_mail_details(mail)).await {
+                Ok(Some(details)) => details,
+                // A mail with no details is normal — `prefetch_details`
+                // caches those too. There is no header block to read, so
+                // skip it without holding the marker back.
+                Ok(None) => continue,
+                // A failed fetch is different: retry it on the next start.
+                Err(_) => {
+                    all_ok = false;
+                    continue;
+                }
+            };
+            // Mail this account sent has no stored header block, so `None` is
+            // an ordinary outcome here. It must not hold the marker back, or
+            // the pass would repeat in full on every start.
+            let Some(message_id) = header_message_id(&details) else {
+                continue;
+            };
+            if let Err(error) = local_store.remember_message_id(&message_id, &eid) {
+                warn!("Message-ID backfill could not record {eid}: {error}");
+                all_ok = false;
+            } else {
+                found += 1;
+            }
+        }
+    }
+    // Only mark done if nothing errored, so a partial run retries next boot.
+    if all_ok {
+        if let Err(error) = local_store.set_meta(MESSAGE_ID_BACKFILL_MARKER, "1") {
+            warn!("Could not persist Message-ID backfill marker: {error}");
+        }
+    }
+    info!(
+        "Message-ID backfill complete ({found} recorded from {fetched} fetched, {} indexed in all)",
+        local_store.message_id_count()
+    );
 }
 
 /// Event-driven background prefetch. Wakes whenever the `MailStore`'s
@@ -693,10 +894,12 @@ pub(crate) async fn load_cached_folder(
     // the `Vec` is built.
     let ls = local_store.clone();
     let folder_id = folder.id.clone();
-    let stored_mails = tokio::task::spawn_blocking(move || -> Result<Vec<StoredMail>, String> {
+    type Loaded = (Vec<StoredMail>, u32);
+    let loaded = tokio::task::spawn_blocking(move || -> Result<Loaded, String> {
         let metas = ls
             .load_folder_metadata(&folder_id)
             .map_err(|e| format!("{e}"))?;
+        let uid_next = persisted_uid_next(&ls, &folder_id);
 
         let mut stored_mails = Vec::with_capacity(metas.len());
         for meta in &metas {
@@ -725,14 +928,41 @@ pub(crate) async fn load_cached_folder(
                 attachments_pending: false,
             });
         }
-        Ok(stored_mails)
+        Ok((stored_mails, uid_next))
     })
     .await
     .map_err(|e| format!("cache load task failed: {e}"))??;
 
+    let (stored_mails, uid_next) = loaded;
     let count = stored_mails.len();
-    store.set_folder(&folder.id, stored_mails).await;
+    store
+        .set_folder_with_uid_next(&folder.id, stored_mails, uid_next)
+        .await;
     Ok(count)
+}
+
+/// Make `folders` the list IMAP clients see. Each folder's `UIDNEXT` is taken
+/// from the disk cache first: a client may ask for a folder's status before
+/// its mails are loaded, or after their load failed.
+pub(crate) async fn publish_folder_list(
+    store: &MailStore,
+    local_store: &LocalStore,
+    folders: Vec<FolderInfo>,
+) {
+    for folder in &folders {
+        let uid_next = persisted_uid_next(local_store, &folder.id);
+        store.raise_uid_next(&folder.id, uid_next).await;
+    }
+    store.set_folder_list(folders).await;
+}
+
+/// The folder's UID counter on disk, for `UIDNEXT`. A failed read falls back
+/// to 1: the folder's own mails then set the floor.
+fn persisted_uid_next(local_store: &LocalStore, folder_id: &str) -> u32 {
+    local_store.folder_next_uid(folder_id).unwrap_or_else(|e| {
+        warn!("Failed to read the UID counter of folder {folder_id}: {e}");
+        1
+    })
 }
 
 /// Sync a folder's full mail-list **metadata** (subject / sender / date /
@@ -867,6 +1097,17 @@ fn prefetch_window(mut mails: Vec<StoredMail>, limit: usize) -> Vec<StoredMail> 
     mails
 }
 
+/// Remember a received mail's Message-ID, so a later reply to it can be
+/// threaded (see `MessageIdIndex`). Called wherever details arrive: body
+/// prefetch, on-demand IMAP FETCH and the event handler.
+pub(crate) fn index_message_id(local_store: &LocalStore, element_id: &str, details: &MailDetails) {
+    if let Some(message_id) = header_message_id(details) {
+        if let Err(error) = local_store.remember_message_id(&message_id, element_id) {
+            warn!("Failed to index message id for {element_id}: {error}");
+        }
+    }
+}
+
 pub(crate) async fn prefetch_details(
     store: &MailStore,
     local_store: &LocalStore,
@@ -953,6 +1194,7 @@ pub(crate) async fn prefetch_details(
             if let Err(error) = local_store.index_body(&eid, &body_text) {
                 warn!("Failed to index complete message: {error}");
             }
+            index_message_id(local_store, &eid, details);
         }
         store
             .update_complete_mail(&folder.id, &eid, details, rfc)
@@ -1436,5 +1678,97 @@ mod tests {
         assert_eq!(removed, vec!["gone".to_string()]);
         assert_eq!(store.get_folder("keep").await.len(), 1);
         assert!(store.get_folder("gone").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn uid_next_is_one_until_a_folder_holds_something() {
+        let store = MailStore::new();
+        assert_eq!(store.folder_with_uid_next("unknown").await.1, 1);
+        store.set_folder("A", vec![]).await;
+        assert_eq!(store.folder_with_uid_next("A").await.1, 1);
+        // A mail whose UID could not be allocated carries 0.
+        store
+            .set_folder("A", vec![stored(make_mail("L1", "e0", "s", true), 0)])
+            .await;
+        assert_eq!(store.folder_with_uid_next("A").await.1, 1);
+    }
+
+    #[tokio::test]
+    async fn uid_next_follows_arrivals_and_never_goes_back() {
+        let store = MailStore::new();
+        store
+            .set_folder(
+                "A",
+                vec![
+                    stored(make_mail("L1", "e1", "one", true), 1),
+                    stored(make_mail("L1", "e7", "seven", true), 7),
+                ],
+            )
+            .await;
+        assert_eq!(store.folder_with_uid_next("A").await.1, 8);
+
+        store
+            .upsert_mail_in_folder("A", stored(make_mail("L1", "e9", "nine", true), 9))
+            .await;
+        let (mails, uid_next) = store.folder_with_uid_next("A").await;
+        assert_eq!((mails.len(), uid_next), (3, 10));
+
+        // The highest-UID mail leaves, by each of the three ways out.
+        assert!(store.remove_mail_from_folder("A", "e9").await);
+        assert_eq!(store.folder_with_uid_next("A").await.1, 10);
+        store.remove_mail_everywhere("e7").await;
+        assert_eq!(store.folder_with_uid_next("A").await.1, 10);
+        store.set_folder("A", vec![]).await;
+        assert_eq!(store.folder_with_uid_next("A").await.1, 10);
+
+        // Other folders keep their own count.
+        store
+            .upsert_mail_in_folder("B", stored(make_mail("L1", "b1", "b", true), 1))
+            .await;
+        assert_eq!(store.folder_with_uid_next("B").await.1, 2);
+    }
+
+    #[tokio::test]
+    async fn a_listed_folder_announces_its_disk_counter_before_it_is_loaded() {
+        use crypto_primitives::{aes::Aes256Key, key::GenericAesKey};
+        let dir = std::env::temp_dir().join(format!("tb_listed_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[5; 32]).unwrap());
+        let local = LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap();
+        local
+            .allocate_folder_uids("A", &["e1", "e2", "e3"])
+            .unwrap();
+        let folder = |id: &str| FolderInfo {
+            id: id.to_string(),
+            list_id: "folders".to_string(),
+            entries_list_id: format!("{id}_entries"),
+            kind: tutabridge_tuta::folder_system::MailSetKind::Custom,
+            imap_path: id.to_string(),
+            special_use: None,
+        };
+
+        let store = MailStore::new();
+        publish_folder_list(&store, &local, vec![folder("A"), folder("B")]).await;
+        // Listed, mails not loaded yet (or their load failed).
+        let (mails, uid_next) = store.folder_with_uid_next("A").await;
+        assert_eq!((mails.len(), uid_next), (0, 4));
+        assert_eq!(store.folder_with_uid_next("B").await.1, 1);
+        assert_eq!(store.list_folders().await.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uid_next_takes_the_disk_counter_over_the_mails_held() {
+        let store = MailStore::new();
+        let mails = vec![stored(make_mail("L1", "e1", "one", true), 1)];
+        // UIDs 2 and 3 were handed out, then their mails deleted.
+        store.set_folder_with_uid_next("A", mails.clone(), 4).await;
+        assert_eq!(store.folder_with_uid_next("A").await.1, 4);
+        // A counter behind the mails never wins.
+        store.set_folder_with_uid_next("B", mails, 1).await;
+        assert_eq!(store.folder_with_uid_next("B").await.1, 2);
+        let top = vec![stored(make_mail("L1", "max", "max", true), u32::MAX)];
+        store.set_folder_with_uid_next("C", top, 1).await;
+        assert_eq!(store.folder_with_uid_next("C").await.1, u32::MAX);
     }
 }

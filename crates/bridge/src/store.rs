@@ -7,10 +7,20 @@ use crypto_primitives::randomizer_facade::RandomizerFacade;
 use log::{debug, warn};
 use rusqlite::{Connection, OptionalExtension};
 
-/// Bumped when the on-disk schema changes. A mismatch drops the cached tables
-/// (mails + sync_state + event_bus_state) and triggers a full re-sync;
-/// encrypted .eml files are keyed by element id and survive the migration.
-const SCHEMA_VERSION: &str = "4";
+/// Bumped when the on-disk schema changes, or when what an existing cache
+/// holds can no longer be trusted. A mismatch drops the cached tables
+/// (mails + sync_state + event_bus_state + mail_fts) and the markers that
+/// said they were complete, and triggers a full re-sync; encrypted .eml files
+/// are keyed by element id and survive the migration.
+///
+/// 5: up to 4, a mail moved to another folder kept the UID of the folder it
+/// left, so a folder could hold two mails on one UID.
+const SCHEMA_VERSION: &str = "5";
+
+/// Set once every folder's mail list has been synced in full.
+pub(crate) const FULL_METADATA_MARKER: &str = "full_metadata_synced_v1";
+/// Set once the cached bodies have been indexed for full-text search.
+pub(crate) const FTS_BACKFILL_MARKER: &str = "body_fts_indexed_v1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -127,6 +137,18 @@ impl LocalStore {
                  DROP TABLE IF EXISTS event_bus_state;
                  DROP TABLE IF EXISTS mail_fts;",
             )?;
+            // These two say the tables just dropped are complete. Left set,
+            // a folder whose re-sync fails is never retried, and the bodies
+            // kept on disk are never indexed again.
+            conn.execute(
+                "DELETE FROM store_meta WHERE key IN (?1, ?2)",
+                [FULL_METADATA_MARKER, FTS_BACKFILL_MARKER],
+            )?;
+            // The UID counters went with `sync_state`, so every UID is about
+            // to be handed out again. All of this runs before the schema
+            // version is stamped below: if it fails, the next open comes back
+            // here.
+            renew_uid_validity(&conn, stored_uid_validity(&conn)?)?;
         }
 
         conn.execute_batch(&format!(
@@ -155,6 +177,10 @@ impl LocalStore {
                 last_batch_id  TEXT NOT NULL,
                 updated_at_ms  INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS message_ids (
+                message_id  TEXT PRIMARY KEY,
+                element_id  TEXT NOT NULL
+            );
             CREATE VIRTUAL TABLE IF NOT EXISTS mail_fts USING fts5(
                 element_id UNINDEXED,
                 body,
@@ -162,7 +188,6 @@ impl LocalStore {
             );
             INSERT OR REPLACE INTO store_meta(key, value) VALUES ('schema_version', '{SCHEMA_VERSION}');"
         ))?;
-
         debug!("LocalStore opened at {}", db_path.display());
 
         Ok(Self {
@@ -182,6 +207,14 @@ impl LocalStore {
         .is_ok()
     }
 
+    /// The IMAP `UIDVALIDITY` of every mailbox. It changes whenever the UID
+    /// counters start over (cache reset, schema change, new cache), which is
+    /// how a client learns that the UIDs it remembers no longer hold. A cache
+    /// that predates this value keeps 1, the value it was always served with.
+    pub fn uid_validity(&self) -> Result<u32, StoreError> {
+        stored_uid_validity(&self.conn.lock().unwrap())
+    }
+
     /// Read a value from the generic `store_meta` key-value table.
     pub fn get_meta(&self, key: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
@@ -191,6 +224,60 @@ impl LocalStore {
             |row| row.get::<_, String>(0),
         )
         .ok()
+    }
+
+    /// Remember that a mail we hold carries this RFC `Message-ID`.
+    ///
+    /// Tuta keeps the id in `ConversationEntry.messageId`, bare, and that is
+    /// what a reply has to pass as `previousMessageId`. The same string is in
+    /// the mail's stored header block, so indexing it as mail arrives lets a
+    /// later reply be threaded without asking the server anything.
+    ///
+    /// `message_id` is stored bare: callers strip the angle brackets, because
+    /// a submission's `In-Reply-To` is parsed bare too.
+    pub fn remember_message_id(
+        &self,
+        message_id: &str,
+        element_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO message_ids(message_id, element_id) VALUES (?1, ?2)",
+            [message_id, element_id],
+        )?;
+        Ok(())
+    }
+
+    /// Is this `Message-ID` one of a mail we hold? See `remember_message_id`.
+    pub fn knows_message_id(&self, message_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM message_ids WHERE message_id = ?1",
+            [message_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok()
+    }
+
+    /// Element ids that already have a `Message-ID` on record. The backfill
+    /// uses this to skip mails it has already resolved, so an interrupted
+    /// pass costs only the mails it had not reached.
+    pub fn indexed_element_ids(&self) -> std::collections::HashSet<String> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = std::collections::HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT element_id FROM message_ids") {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
+    }
+
+    /// How many Message-IDs are indexed. Diagnostics only.
+    pub fn message_id_count(&self) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM message_ids", [], |row| row.get(0))
+            .unwrap_or(0)
     }
 
     /// Write a value into the generic `store_meta` key-value table.
@@ -206,13 +293,21 @@ impl LocalStore {
     pub fn reset(&self) -> Result<(), StoreError> {
         warn!("Resetting local store — all cached data will be deleted");
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch(&format!(
+        // A store being reset may not be readable; 1 is what it then served.
+        let previous = stored_uid_validity(&conn).unwrap_or(1);
+        // One transaction: the counters never start over under the old
+        // UIDVALIDITY.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(&format!(
             "DELETE FROM mails;
              DELETE FROM sync_state;
              DELETE FROM store_meta;
              DELETE FROM mail_fts;
+             DELETE FROM message_ids;
              INSERT INTO store_meta(key, value) VALUES ('schema_version', '{SCHEMA_VERSION}');"
         ))?;
+        renew_uid_validity(&tx, previous)?;
+        tx.commit()?;
         drop(conn);
 
         if self.mails_dir.exists() {
@@ -271,6 +366,7 @@ impl LocalStore {
                 received_date_ms = excluded.received_date_ms,
                 unread = excluded.unread,
                 has_details = excluded.has_details,
+                uid = CASE WHEN excluded.uid > 0 THEN excluded.uid ELSE mails.uid END,
                 mail_json = excluded.mail_json",
             rusqlite::params![
                 meta.element_id,
@@ -305,6 +401,7 @@ impl LocalStore {
                     received_date_ms = excluded.received_date_ms,
                     unread = excluded.unread,
                     has_details = CASE WHEN excluded.has_details = 1 THEN 1 ELSE mails.has_details END,
+                    uid = CASE WHEN excluded.uid > 0 THEN excluded.uid ELSE mails.uid END,
                     mail_json = excluded.mail_json",
             )?;
             for meta in metas {
@@ -360,6 +457,23 @@ impl LocalStore {
         Ok(map)
     }
 
+    /// Return the next IMAP UID that would be assigned in `folder_id`.
+    /// Defaults to `1` for folders that have never received a message.
+    /// The counter only advances, so deleting or expunging the highest-UID
+    /// message never makes `UIDNEXT` decrease (RFC 3501 §2.3.1.1).
+    pub fn folder_next_uid(&self, folder_id: &str) -> Result<u32, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let next: i64 = conn
+            .query_row(
+                "SELECT next_uid FROM sync_state WHERE folder_id = ?1",
+                [folder_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(1);
+        Ok(clamp_uid_next(next))
+    }
+
     pub fn delete_mails_not_in(
         &self,
         folder_id: &str,
@@ -388,8 +502,11 @@ impl LocalStore {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             {
                 let mut stmt = conn.prepare_cached("DELETE FROM mails WHERE element_id = ?1")?;
+                let mut ids =
+                    conn.prepare_cached("DELETE FROM message_ids WHERE element_id = ?1")?;
                 for eid in &deleted {
                     stmt.execute([eid])?;
+                    ids.execute([eid])?;
                 }
             }
             conn.execute_batch("COMMIT")?;
@@ -404,6 +521,21 @@ impl LocalStore {
             "UPDATE mails SET has_details = 1 WHERE element_id = ?1",
             [element_id],
         )?;
+        Ok(())
+    }
+
+    /// [`Self::mark_has_details`] for many mails, in one transaction.
+    pub fn mark_has_details_batch(&self, element_ids: &[&str]) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE mails SET has_details = 1 WHERE element_id = ?1")?;
+            for element_id in element_ids {
+                stmt.execute([element_id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -620,6 +752,11 @@ impl LocalStore {
             .filter_map(|r| r.ok())
             .collect();
         if !ids.is_empty() {
+            conn.execute(
+                "DELETE FROM message_ids WHERE element_id IN \
+                 (SELECT element_id FROM mails WHERE folder_id = ?1)",
+                [folder_id],
+            )?;
             conn.execute("DELETE FROM mails WHERE folder_id = ?1", [folder_id])?;
         }
         Ok(ids)
@@ -631,10 +768,74 @@ impl LocalStore {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute("DELETE FROM mails WHERE element_id = ?1", [element_id])?;
+            // A reply to a deleted mail must not thread to an id the server
+            // no longer holds.
+            conn.execute(
+                "DELETE FROM message_ids WHERE element_id = ?1",
+                [element_id],
+            )?;
         }
         self.delete_eml(element_id)?;
         self.unindex_body(element_id)?;
         Ok(())
+    }
+}
+
+const UID_VALIDITY_KEY: &str = "uid_validity";
+
+/// The stored `UIDVALIDITY`, or 1 when there is none. A failed read is an
+/// error, not 1: it must not pass for a cache that predates the value.
+fn stored_uid_validity(conn: &Connection) -> Result<u32, StoreError> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = ?1",
+            [UID_VALIDITY_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(1))
+}
+
+/// Store a `UIDVALIDITY` above `previous` (RFC 3501 §2.3.1.1): the current
+/// time in seconds, the usual choice, or `previous + 1` if the clock is
+/// behind it.
+fn renew_uid_validity(conn: &Connection, previous: u32) -> Result<(), StoreError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    conn.execute(
+        "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?1, ?2)",
+        rusqlite::params![
+            UID_VALIDITY_KEY,
+            next_uid_validity(previous, now).to_string()
+        ],
+    )?;
+    Ok(())
+}
+
+fn next_uid_validity(previous: u32, now_secs: u64) -> u32 {
+    let from_clock = u32::try_from(now_secs).unwrap_or(u32::MAX);
+    from_clock.max(previous.saturating_add(1))
+}
+
+/// Clamp a raw SQLite `sync_state.next_uid` value into the valid RFC 3501
+/// `nz-number` range (`1..=u32::MAX`).
+fn clamp_uid_next(raw: i64) -> u32 {
+    if raw < 1 {
+        1
+    } else if raw > i64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        raw as u32
+    }
+}
+
+impl crate::tuta::MessageIdIndex for LocalStore {
+    fn knows_message_id(&self, message_id: &str) -> bool {
+        LocalStore::knows_message_id(self, message_id)
     }
 }
 
@@ -656,6 +857,77 @@ mod tests {
         let db_path = tmp_dir.join("test.db");
         let mails_dir = tmp_dir.join("mails");
         LocalStore::open(&db_path, &mails_dir, key).unwrap()
+    }
+
+    #[test]
+    fn message_ids_are_remembered_and_found() {
+        let store = open_memory_store();
+        assert_eq!(store.message_id_count(), 0);
+        assert!(!store.knows_message_id("a1b2@mail.example.org"));
+
+        store
+            .remember_message_id("a1b2@mail.example.org", "elem1")
+            .unwrap();
+        assert!(store.knows_message_id("a1b2@mail.example.org"));
+        assert_eq!(store.message_id_count(), 1);
+
+        // Ids are matched exactly: a reply's In-Reply-To is parsed bare, so a
+        // bracketed form is a different string and must not match.
+        assert!(!store.knows_message_id("<a1b2@mail.example.org>"));
+        assert!(!store.knows_message_id("other@example.org"));
+
+        // Re-indexing the same mail is idempotent, not a duplicate row.
+        store
+            .remember_message_id("a1b2@mail.example.org", "elem1")
+            .unwrap();
+        assert_eq!(store.message_id_count(), 1);
+    }
+
+    #[test]
+    fn removing_a_mail_forgets_its_message_id() {
+        let store = open_memory_store();
+        for (eid, folder) in [
+            ("a", "inbox"),
+            ("b", "inbox"),
+            ("c", "doomed"),
+            ("d", "kept"),
+        ] {
+            store.upsert_mail_metadata(&meta(eid, folder, 0)).unwrap();
+            store
+                .remember_message_id(&format!("{eid}@example.org"), eid)
+                .unwrap();
+        }
+        store.delete_mail("a").unwrap();
+        assert!(!store.knows_message_id("a@example.org"));
+        store.delete_mails_not_in("inbox", &[]).unwrap();
+        assert!(!store.knows_message_id("b@example.org"));
+        store.delete_folder_mails("doomed").unwrap();
+        assert!(!store.knows_message_id("c@example.org"));
+        // Mail still held keeps its id until a reset drops everything.
+        assert!(store.knows_message_id("d@example.org"));
+        store.reset().unwrap();
+        assert_eq!(store.message_id_count(), 0);
+    }
+
+    #[test]
+    fn the_index_survives_reopening_the_store() {
+        let key = test_key();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tutabridge_test_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("test.db");
+        let mails_dir = tmp_dir.join("mails");
+
+        {
+            let store = LocalStore::open(&db_path, &mails_dir, key.clone()).unwrap();
+            store
+                .remember_message_id("kept@example.org", "elem1")
+                .unwrap();
+        }
+        // The point of putting this on disk rather than in a cache: a reply
+        // sent days after the mail arrived still threads.
+        let store = LocalStore::open(&db_path, &mails_dir, key).unwrap();
+        assert!(store.knows_message_id("kept@example.org"));
     }
 
     fn meta(element_id: &str, folder_id: &str, received: i64) -> MailMetadata {
@@ -850,6 +1122,33 @@ mod tests {
     }
 
     #[test]
+    fn folder_next_uid_starts_at_one_advances_and_survives_deletes() {
+        let store = open_memory_store();
+        assert_eq!(store.folder_next_uid("inbox").unwrap(), 1);
+        assert_eq!(store.folder_next_uid("sent").unwrap(), 1);
+
+        let allocated = store.allocate_folder_uids("inbox", &["a", "b"]).unwrap();
+        assert_eq!(allocated["b"], 2);
+        assert_eq!(store.folder_next_uid("inbox").unwrap(), 3);
+        assert_eq!(store.folder_next_uid("sent").unwrap(), 1);
+
+        // Removing every mail from the folder must not lower its next_uid.
+        let mut m1 = meta("a", "inbox", 1);
+        m1.uid = 1;
+        let mut m2 = meta("b", "inbox", 2);
+        m2.uid = 2;
+        store.upsert_mail_metadata(&m1).unwrap();
+        store.upsert_mail_metadata(&m2).unwrap();
+        let deleted = store.delete_mails_not_in("inbox", &[]).unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(store.folder_next_uid("inbox").unwrap(), 3);
+
+        // A full cache reset clears sync_state back to 1.
+        store.reset().unwrap();
+        assert_eq!(store.folder_next_uid("inbox").unwrap(), 1);
+    }
+
+    #[test]
     fn test_open_and_verify() {
         let store = open_memory_store();
         assert!(store.verify_key());
@@ -1032,5 +1331,190 @@ mod tests {
 
         store.mark_has_details("det").unwrap();
         assert!(store.load_folder_metadata("inbox").unwrap()[0].has_details);
+    }
+
+    #[test]
+    fn a_moved_mail_takes_the_uid_of_its_new_folder() {
+        let store = open_memory_store();
+        let uid_of = |folder: &str, eid: &str| {
+            store
+                .load_folder_metadata(folder)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.element_id == eid)
+                .map(|m| m.uid)
+        };
+        let mut in_a = meta("moved", "A", 1);
+        in_a.uid = 50;
+        store.upsert_mail_metadata(&in_a).unwrap();
+
+        // Moved to B, where it is given UID 4. The row is keyed by element id,
+        // so this is an update: it must not keep the 50 it had in A.
+        let mut in_b = meta("moved", "B", 1);
+        in_b.uid = 4;
+        store.upsert_mail_metadata(&in_b).unwrap();
+        assert_eq!(uid_of("B", "moved"), Some(4));
+        assert_eq!(uid_of("A", "moved"), None);
+
+        // Same through the batch a folder sync writes.
+        let mut in_c = meta("moved", "C", 1);
+        in_c.uid = 9;
+        store.upsert_mail_metadata_batch(&[in_c]).unwrap();
+        assert_eq!(uid_of("C", "moved"), Some(9));
+
+        // 0 means the caller could not allocate a UID: the one on record stays.
+        store.upsert_mail_metadata(&meta("moved", "C", 1)).unwrap();
+        assert_eq!(uid_of("C", "moved"), Some(9));
+        store
+            .upsert_mail_metadata_batch(&[meta("moved", "C", 1)])
+            .unwrap();
+        assert_eq!(uid_of("C", "moved"), Some(9));
+    }
+
+    #[test]
+    fn clamp_uid_next_keeps_the_counter_a_valid_uid() {
+        assert_eq!(clamp_uid_next(i64::MIN), 1);
+        assert_eq!(clamp_uid_next(0), 1);
+        assert_eq!(clamp_uid_next(1), 1);
+        assert_eq!(clamp_uid_next(112), 112);
+        assert_eq!(clamp_uid_next(i64::from(u32::MAX)), u32::MAX);
+        assert_eq!(clamp_uid_next(i64::from(u32::MAX) + 1), u32::MAX);
+        assert_eq!(clamp_uid_next(i64::MAX), u32::MAX);
+
+        // And it is applied to what the counter row holds.
+        let store = open_memory_store();
+        let set_counter = |raw: i64| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO sync_state(folder_id, next_uid) VALUES ('f', ?1)",
+                    [raw],
+                )
+                .unwrap();
+        };
+        set_counter(0);
+        assert_eq!(store.folder_next_uid("f").unwrap(), 1);
+        set_counter(i64::from(u32::MAX) + 7);
+        assert_eq!(store.folder_next_uid("f").unwrap(), u32::MAX);
+    }
+
+    fn reopen(dir: &Path, key_byte: u8) -> LocalStore {
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[key_byte; 32]).unwrap());
+        LocalStore::open(&dir.join("test.db"), &dir.join("mails"), key).unwrap()
+    }
+
+    fn fresh_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tutabridge_test_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn uid_validity_is_new_for_a_new_cache_and_kept_across_reopens() {
+        let dir = fresh_dir();
+        let first = reopen(&dir, 3).uid_validity().unwrap();
+        // The current time: far above the 1 every older cache was served with.
+        assert!(first > 1_700_000_000, "got {first}");
+        assert_eq!(reopen(&dir, 3).uid_validity().unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uid_validity_stays_1_for_a_cache_that_predates_it() {
+        let dir = fresh_dir();
+        let store = reopen(&dir, 3);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM store_meta WHERE key = 'uid_validity'", [])
+            .unwrap();
+        drop(store);
+        // Same schema, no stored value: nothing was renumbered, and clients
+        // know this cache under 1.
+        assert_eq!(reopen(&dir, 3).uid_validity().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uid_validity_grows_when_the_uid_counters_start_over() {
+        let dir = fresh_dir();
+        let store = reopen(&dir, 3);
+        let first = store.uid_validity().unwrap();
+        store.allocate_folder_uids("inbox", &["a", "b"]).unwrap();
+
+        store.reset().unwrap();
+        let after_reset = store.uid_validity().unwrap();
+        assert!(after_reset > first, "{after_reset} <= {first}");
+        assert_eq!(store.folder_next_uid("inbox").unwrap(), 1);
+
+        // A schema change drops the counters too.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE store_meta SET value = '0' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        drop(store);
+        let after_migration = reopen(&dir, 3).uid_validity().unwrap();
+        assert!(
+            after_migration > after_reset,
+            "{after_migration} <= {after_reset}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_uid_validity_is_the_clock_unless_it_would_not_grow() {
+        assert_eq!(next_uid_validity(1, 1_800_000_000), 1_800_000_000);
+        // Two renewals in the same second, or a clock set in the past.
+        assert_eq!(
+            next_uid_validity(1_800_000_000, 1_800_000_000),
+            1_800_000_001
+        );
+        assert_eq!(next_uid_validity(1_800_000_000, 12), 1_800_000_001);
+        assert_eq!(next_uid_validity(1, 0), 2);
+        assert_eq!(next_uid_validity(1, u64::MAX), u32::MAX);
+        assert_eq!(next_uid_validity(u32::MAX, 5), u32::MAX);
+    }
+
+    #[test]
+    fn a_schema_change_drops_the_cache_and_the_markers_that_vouched_for_it() {
+        let dir = fresh_dir();
+        let store = reopen(&dir, 3);
+        store.upsert_mail_metadata(&meta("m1", "inbox", 1)).unwrap();
+        store.allocate_folder_uids("inbox", &["m1"]).unwrap();
+        store.write_eml("m1", "Subject: s\r\n\r\nzanzibar").unwrap();
+        store.index_body("m1", "zanzibar").unwrap();
+        store.set_event_bus_batch_id("group", "batch0").unwrap();
+        store.set_meta(FULL_METADATA_MARKER, "1").unwrap();
+        store.set_meta(FTS_BACKFILL_MARKER, "1").unwrap();
+        store.set_meta("schema_version", "4").unwrap();
+        drop(store);
+
+        let store = reopen(&dir, 3);
+        assert!(store.load_folder_metadata("inbox").unwrap().is_empty());
+        assert_eq!(store.folder_next_uid("inbox").unwrap(), 1);
+        assert!(store.load_event_bus_state().unwrap().is_empty());
+        assert!(store.search_body("zanzibar").unwrap().is_empty());
+        // Left set, a start that follows a failed re-sync would skip the full
+        // sync, and the bodies still on disk would never be indexed again.
+        assert_eq!(store.get_meta(FULL_METADATA_MARKER), None);
+        assert_eq!(store.get_meta(FTS_BACKFILL_MARKER), None);
+        assert!(store.has_eml("m1"));
+
+        // Once on the current schema, opening drops nothing.
+        store.upsert_mail_metadata(&meta("m2", "inbox", 2)).unwrap();
+        store.set_meta(FULL_METADATA_MARKER, "1").unwrap();
+        drop(store);
+        let store = reopen(&dir, 3);
+        assert_eq!(store.load_folder_metadata("inbox").unwrap().len(), 1);
+        assert_eq!(store.get_meta(FULL_METADATA_MARKER).as_deref(), Some("1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
