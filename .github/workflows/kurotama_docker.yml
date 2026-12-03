@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: Branch to build (empty: the branch this run is started from). Pushed as the dev tag.
+        description: "Branch to build (empty means the branch this run is started from). Pushed as the dev tag."
         type: string
         default: ""
 
