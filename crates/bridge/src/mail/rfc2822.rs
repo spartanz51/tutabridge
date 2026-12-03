@@ -1,4 +1,6 @@
 use base64::Engine;
+use time::macros::format_description;
+use time::OffsetDateTime;
 use tutasdk::entities::generated::tutanota::{Mail, MailAddress, MailDetails, TutanotaFile};
 
 /// One decrypted attachment as it lands in the RFC 2822 we serve over IMAP:
@@ -304,6 +306,20 @@ impl QuotedText {
     }
 }
 
+/// The bare `Message-ID` of a received mail, from the header block Tuta stores
+/// with it. It equals `ConversationEntry.messageId` without the brackets.
+/// `None` for mail this account sent, which has no stored header block.
+pub(crate) fn header_message_id(details: &MailDetails) -> Option<String> {
+    let headers = details.headers.as_ref()?;
+    // Plain text despite the name; a live mailbox fills `compressedHeaders`.
+    let raw = headers
+        .compressedHeaders
+        .as_deref()
+        .or(headers.headers.as_deref())?;
+    // The parser that reads a submission's In-Reply-To, so both sides agree.
+    super::parser::parse_message_id(raw)
+}
+
 /// The `(name, address)` pairs of a received mail's Reply-To, addresses
 /// trimmed and blank entries dropped. The `Reply-To:` header and the IMAP
 /// ENVELOPE both read this, so they cannot disagree on what counts as an
@@ -373,65 +389,31 @@ pub(crate) fn encode_header_value(s: &str) -> String {
     }
 }
 
+/// The UTC date and time of a Tuta timestamp. Tuta dates are always in
+/// range; one that is not falls back to the epoch rather than failing.
+pub(crate) fn utc_datetime(millis: u64) -> OffsetDateTime {
+    i64::try_from(millis / 1000)
+        .ok()
+        .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+/// `Wed, 25 Dec 2024 12:37:25 +0000`, the `Date:` header form.
 pub(crate) fn format_rfc2822_date(millis: u64) -> String {
-    let secs = millis / 1000;
-    let days = secs / 86400;
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
-
-    let weekday = ((days + 4) % 7) as usize; // 0=Sun, epoch was Thursday
-    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-    let (year, month, day) = days_to_ymd(days);
-    let months = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-
-    let month_idx = month.saturating_sub(1).min(11) as usize;
-
-    format!(
-        "{}, {:02} {} {:04} {:02}:{:02}:{:02} +0000",
-        weekdays[weekday], day, months[month_idx], year, hours, minutes, seconds
-    )
+    utc_datetime(millis)
+        .format(format_description!(
+            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] +0000"
+        ))
+        .unwrap_or_default()
 }
 
-/// Howard Hinnant's civil_from_days algorithm
-/// Returns (year, month 1-12, day 1-31)
-pub(crate) fn days_to_ymd(days: u64) -> (u64, u64, u64) {
-    let z = days + 719468;
-    let era = z / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
-}
-
+/// `25-Dec-2024 12:37:25 +0000`, the IMAP `INTERNALDATE` form.
 pub(crate) fn format_internal_date(millis: u64) -> String {
-    let secs = millis / 1000;
-    let days = secs / 86400;
-    let tod = secs % 86400;
-    let h = tod / 3600;
-    let m = (tod % 3600) / 60;
-    let s = tod % 60;
-
-    let (year, month, day) = days_to_ymd(days);
-    let months = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-
-    let month_idx = month.saturating_sub(1).min(11) as usize;
-
-    format!(
-        "{:02}-{}-{:04} {:02}:{:02}:{:02} +0000",
-        day, months[month_idx], year, h, m, s
-    )
+    utc_datetime(millis)
+        .format(format_description!(
+            "[day]-[month repr:short]-[year] [hour]:[minute]:[second] +0000"
+        ))
+        .unwrap_or_default()
 }
 
 pub(crate) fn base64_encode_body(data: &[u8]) -> String {
@@ -453,55 +435,39 @@ pub(crate) fn extract_headers(rfc: &str) -> String {
 }
 
 /// Strip HTML markup down to readable text for full-text indexing. Drops tags,
-/// the contents of `<script>`/`<style>` blocks, and decodes the handful of
-/// entities that actually show up in mail bodies, then collapses whitespace.
+/// comments, and the contents of `<script>`/`<style>` blocks, decodes HTML
+/// character references via the HTML tokenizer, and collapses whitespace.
 /// This is lossy by design — it only needs to be good enough that a body
 /// search matches the words a human would see, not the markup around them.
 pub(crate) fn strip_html(html: &str) -> String {
+    let mut emitter = html5gum::DefaultEmitter::default();
+    // Read script/style contents as raw text, so a `</b` inside is not a tag.
+    emitter.naively_switch_states(true);
     let mut out = String::with_capacity(html.len());
-    let mut chars = html.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '<' {
-            // Capture the tag name to detect script/style blocks we must skip
-            // wholesale (their text content is not human-visible).
-            let mut tag = String::new();
-            for t in chars.clone().take(6) {
-                if t == '>' || t.is_whitespace() {
-                    break;
-                }
-                tag.push(t.to_ascii_lowercase());
+    let mut skipped = 0usize;
+    for token in html5gum::Tokenizer::new_with_emitter(html, emitter) {
+        let Ok(token) = token;
+        match token {
+            // The tokenizer has already decoded every character reference.
+            html5gum::Token::String(s) if skipped == 0 => {
+                out.push_str(&String::from_utf8_lossy(&s));
             }
-            let skip_block = matches!(tag.trim_start_matches('/'), "script" | "style");
-            // Consume up to and including the closing '>'.
-            for t in chars.by_ref() {
-                if t == '>' {
-                    break;
+            html5gum::Token::StartTag(tag) => {
+                if matches!(&tag.name[..], b"script" | b"style") {
+                    skipped += 1;
                 }
+                out.push(' ');
             }
-            if skip_block && !tag.starts_with('/') {
-                // Swallow everything until the matching closing tag.
-                let close = format!("</{tag}");
-                let mut window = String::new();
-                for t in chars.by_ref() {
-                    window.push(t.to_ascii_lowercase());
-                    if window.ends_with(&close) {
-                        // Drop the rest of the closing tag.
-                        for t2 in chars.by_ref() {
-                            if t2 == '>' {
-                                break;
-                            }
-                        }
-                        break;
-                    }
+            html5gum::Token::EndTag(tag) => {
+                if matches!(&tag.name[..], b"script" | b"style") {
+                    skipped = skipped.saturating_sub(1);
                 }
+                out.push(' ');
             }
-            out.push(' ');
-        } else {
-            out.push(c);
+            _ => {}
         }
     }
-    let decoded = decode_entities(&out);
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn decode_entities(s: &str) -> String {
@@ -552,13 +518,90 @@ pub(crate) fn extract_body_text(rfc: &str) -> String {
 mod tests {
     use super::*;
 
-    fn test_id(s: &str) -> tutasdk::GeneratedId {
-        tutasdk::GeneratedId(s.to_string())
+    mod header_message_id {
+        use super::*;
+        use tutasdk::entities::generated::tutanota::{Body, Header, Recipients};
+
+        /// MailDetails carrying just a header block, which is all this reads.
+        fn details(headers: Option<&str>, compressed: Option<&str>) -> MailDetails {
+            MailDetails {
+                _id: None,
+                sentDate: tutasdk::date::DateTime::from_millis(0),
+                authStatus: 0,
+                replyTos: vec![],
+                recipients: Recipients {
+                    _id: None,
+                    toRecipients: vec![],
+                    ccRecipients: vec![],
+                    bccRecipients: vec![],
+                },
+                headers: Some(Header {
+                    _id: None,
+                    headers: headers.map(str::to_string),
+                    compressedHeaders: compressed.map(str::to_string),
+                    _errors: Default::default(),
+                }),
+                body: Body {
+                    _id: None,
+                    text: None,
+                    compressedText: None,
+                    _errors: Default::default(),
+                },
+            }
+        }
+
+        const BLOCK: &str = "Received: by mx.example.org with SMTP id x\r\n\
+             From: Alice <alice@example.org>\r\n\
+             Message-ID: <a1b2=c3@mail.example.org>\r\n\
+             Subject: Re: [PATCH] example\r\n";
+
+        #[test]
+        fn reads_the_id_bare_from_compressed_headers() {
+            // compressedHeaders is the field a live mailbox populates.
+            let d = details(None, Some(BLOCK));
+            assert_eq!(
+                header_message_id(&d).as_deref(),
+                Some("a1b2=c3@mail.example.org")
+            );
+        }
+
+        #[test]
+        fn falls_back_to_the_plain_headers_field() {
+            let d = details(Some(BLOCK), None);
+            assert_eq!(
+                header_message_id(&d).as_deref(),
+                Some("a1b2=c3@mail.example.org")
+            );
+        }
+
+        #[test]
+        fn the_header_name_is_case_insensitive_and_brackets_are_optional() {
+            let d = details(None, Some("MESSAGE-ID: bare@example.org\r\n"));
+            assert_eq!(header_message_id(&d).as_deref(), Some("bare@example.org"));
+        }
+
+        #[test]
+        fn a_folded_message_id_is_unfolded() {
+            let d = details(None, Some("Message-ID:\r\n <folded@example.org>\r\n"));
+            assert_eq!(header_message_id(&d).as_deref(), Some("folded@example.org"));
+        }
+
+        #[test]
+        fn mail_without_a_header_block_has_no_id() {
+            // Our own sent mail: Tuta stores what arrived over SMTP.
+            let mut d = details(None, None);
+            d.headers = None;
+            assert_eq!(header_message_id(&d), None);
+            // A block with no Message-ID line, likewise.
+            assert_eq!(
+                header_message_id(&details(None, Some("From: a@b\r\n"))),
+                None
+            );
+        }
     }
 
-    #[test]
-    fn test_days_to_ymd_epoch() {
-        assert_eq!(days_to_ymd(0), (1970, 1, 1));
+    fn test_id(s: &str) -> tutasdk::GeneratedId {
+        tutasdk::GeneratedId(s.to_string())
     }
 
     #[test]
@@ -568,9 +611,27 @@ mod tests {
     }
 
     #[test]
+    fn strip_html_decodes_every_character_reference() {
+        // Named, decimal and hexadecimal references, not only the basic five.
+        let html = "<p>caf&eacute; &#233;t&#xe9; &euro;5 &copy; a&nbsp;b &amp;lt; 1 &lt; 2</p>";
+        assert_eq!(strip_html(html), "café été €5 © a b &lt; 1 < 2");
+    }
+
+    #[test]
+    fn strip_html_is_not_fooled_by_markup_lookalikes() {
+        // A `>` inside an attribute value does not end the tag, a comment
+        // is not text, and a `</b` inside a script is not a tag.
+        let html =
+            "<a title=\"a > b\" href=x>link</a><!-- hidden > --><script>if (a</b) x()</script>end";
+        assert_eq!(strip_html(html), "link end");
+    }
+
+    #[test]
     fn strip_html_skips_script_and_style() {
         let html = "<style>.a{color:red}</style><div>Visible</div><script>alert(1)</script>";
         assert_eq!(strip_html(html), "Visible");
+        let upper = "<STYLE>body{}</STYLE><p>Été &mdash; 日本語</p><SCRIPT>x()</SCRIPT>";
+        assert_eq!(strip_html(upper), "Été — 日本語");
     }
 
     #[test]
@@ -596,16 +657,6 @@ mod tests {
     }
 
     #[test]
-    fn test_days_to_ymd_known_dates() {
-        // 2024-01-01 = day 19723 since epoch
-        assert_eq!(days_to_ymd(19723), (2024, 1, 1));
-        // 2000-02-29 (leap year) = day 11016
-        assert_eq!(days_to_ymd(11016), (2000, 2, 29));
-        // 2026-05-20 = day 20593
-        assert_eq!(days_to_ymd(20593), (2026, 5, 20));
-    }
-
-    #[test]
     fn test_format_rfc2822_date_epoch() {
         let result = format_rfc2822_date(0);
         assert_eq!(result, "Thu, 01 Jan 1970 00:00:00 +0000");
@@ -628,6 +679,24 @@ mod tests {
     fn test_format_internal_date_known() {
         let result = format_internal_date(1735130245000);
         assert_eq!(result, "25-Dec-2024 12:37:25 +0000");
+    }
+
+    #[test]
+    fn test_format_dates_leap_day_and_out_of_range_fallback() {
+        // 2000-02-29 00:00:00 UTC = 951782400000 ms (Tuesday)
+        assert_eq!(
+            format_rfc2822_date(951_782_400_000),
+            "Tue, 29 Feb 2000 00:00:00 +0000"
+        );
+        assert_eq!(
+            format_internal_date(951_782_400_000),
+            "29-Feb-2000 00:00:00 +0000"
+        );
+        assert_eq!(
+            format_rfc2822_date(u64::MAX),
+            "Thu, 01 Jan 1970 00:00:00 +0000"
+        );
+        assert_eq!(format_internal_date(u64::MAX), "01-Jan-1970 00:00:00 +0000");
     }
 
     #[test]
@@ -1279,6 +1348,29 @@ mod tests {
         let alt_pos = bs.find("\"ALTERNATIVE\"").unwrap();
         let pdf_pos = bs.find("\"PDF\"").unwrap();
         assert!(alt_pos < pdf_pos);
+
+        // The parts a client fetches by number are the ones the structure
+        // announces, octet for octet.
+        let part = |spec| crate::mail::mime::section(&rfc, spec).unwrap();
+        assert_eq!(part("1.2"), body_b64);
+        assert_eq!(part("2"), pdf_b64);
+        assert_eq!(
+            part("1.MIME"),
+            "Content-Type: multipart/alternative; boundary=\"=_TutaBridgeAlt_list_att_elem_att\"\r\n\r\n"
+        );
+        let sizes: Vec<String> = ["1.1", "1.2", "2"]
+            .iter()
+            .map(|spec| format!("\"BASE64\" {}", part(spec).len()))
+            .collect();
+        let found: Vec<&str> = bs
+            .match_indices("\"BASE64\" ")
+            .map(|(i, _)| {
+                let end = i + 9 + bs[i + 9..].find([' ', ')']).unwrap();
+                &bs[i..end]
+            })
+            .collect();
+        assert_eq!(found, sizes);
+        assert!(crate::mail::mime::section(&rfc, "3").is_none());
     }
 
     #[test]

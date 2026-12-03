@@ -12,6 +12,15 @@ pub fn is_hashed(configured: &str) -> bool {
     configured.starts_with(ARGON2_PREFIX)
 }
 
+/// The password as it may be shown to the user: a hash is not the password, so
+/// it is refused rather than printed as if it were.
+pub fn reveal(password: String) -> Result<String, String> {
+    if is_hashed(&password) {
+        return Err("The bridge password is stored as an Argon2 hash and cannot be shown".into());
+    }
+    Ok(password)
+}
+
 /// Whether `supplied` matches the configured bridge password.
 pub fn verify(supplied: &str, configured: &str) -> bool {
     if !is_hashed(configured) {

@@ -31,17 +31,17 @@ Tuta, possibly revisited later).
 
 | Patch | PR title | Status | Notes |
 |---|---|---|---|
-| 01 optional empty | Treat an empty optional encrypted value as null | merged, #11640 | In Tuta's `crypto/dev` since 2026-10-13, to reach `master` with a future release; the patch is that commit. Delete it when the generator reports it included. |
+| 01 optional empty | Treat an empty optional encrypted value as null | merged in 373, #11640 | Part of the official SDK since `tutanota-release-373.261126.0`; the patch was deleted with that bump. |
 | 02 normalize address | Normalize the mail address in create_session | planned | Bug fix, TS `LoginFacade` parity. |
-| 03 account KDF | Derive the passphrase key with the account's KDF | planned | Bug fix: a Bcrypt account got a wrong verifier, and a panic in the KDF helper. |
+| 03 account KDF | Use the account KDF when creating a session | open #11692 | Bug fix: a Bcrypt account got a wrong verifier, and a panic in the KDF helper. |
 | 04 load multiple | Load list elements by id in batches | planned | Same scope as declined #10854; only as a hand-written resubmission. |
 | 05 blob downloads | | internal | Same area as declined #10870. An upstream version would follow TS, where blob elements load through `loadMultiple`. |
 | 06 blob elements | | internal | Same. |
 | 07 parse raw | | internal | Plumbing with no TS counterpart. |
 | 08 interactive session | | internal | The declined #10871 scope. |
 | 09 owner session key | Decrypt a parsed entity with a session key from its owner | maybe | TS passes an owner-encrypted key provider (`keyProviderFromInstance`) and leaves the child's own key fields alone; an upstream version would take that shape. |
-| 10 AEAD session reads | | internal | Tuta is reworking AEAD on `crypto/dev` with a different v2 protocol. |
-| 11 AEAD group reads | | internal | Same. |
+| 10 AEAD session reads | | internal | Follows the protocol Tuta shipped in release 373. |
+| 11 AEAD group reads | | internal | Same. Rewritten for 373, where the group key gives an instance key first. |
 | 13 Android logger | Honor the logging feature on Android | internal | Prevents the SDK from installing a second global logger when embedded in the CLI. Android builds are checked in CI; execution on a device still needs validation. |
 
 ## History
@@ -55,3 +55,4 @@ Tuta, possibly revisited later).
 - **October 2026**: #11640 (empty optional encrypted value), written by hand
   from patch 01, was accepted on 2026-10-13 into `crypto/dev`, the first
   patch taken upstream.
+- **November 2026**: release 373 ships #11640, and patch 01 was deleted.

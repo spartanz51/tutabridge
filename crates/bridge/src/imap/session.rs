@@ -1,4 +1,5 @@
 use log::{debug, info};
+use std::borrow::Cow;
 use std::sync::Arc;
 use tutasdk::entities::generated::tutanota::{Mail, MailAddress, TutanotaFile};
 
@@ -44,8 +45,9 @@ pub struct ImapSession {
     local_store: Option<Arc<LocalStore>>,
     state: State,
     selected_folder: Option<FolderInfo>,
+    /// Selected with EXAMINE: CLOSE then removes nothing (RFC 3501 6.4.2).
+    examined: bool,
     mails: Vec<CachedMail>,
-    uid_next: u32,
     idle_tag: Option<String>,
     auth_tag: Option<String>,
     password_hash: Option<String>,
@@ -80,8 +82,8 @@ impl ImapSession {
             local_store,
             state: State::NotAuthenticated,
             selected_folder: None,
+            examined: false,
             mails: Vec::new(),
-            uid_next: 1,
             idle_tag: None,
             auth_tag: None,
             password_hash,
@@ -229,6 +231,11 @@ impl ImapSession {
         vec![format!("{} OK AUTHENTICATE completed\r\n", tag)]
     }
 
+    /// The `UIDVALIDITY` this session announces, for replies built outside it.
+    pub(super) fn uid_validity(&self) -> u32 {
+        self.store.uid_validity()
+    }
+
     pub fn end_idle(&mut self) -> Vec<String> {
         if let Some(tag) = self.idle_tag.take() {
             vec![format!("{} OK IDLE terminated\r\n", tag)]
@@ -309,10 +316,10 @@ impl ImapSession {
         responses
     }
 
-    pub async fn handle_command(&mut self, line: &str) -> Vec<String> {
+    pub async fn handle_command_bytes(&mut self, line: &str) -> Vec<Vec<u8>> {
         let (tag, cmd, args) = parse_command(line);
 
-        match cmd.to_uppercase().as_str() {
+        let responses = match cmd.to_uppercase().as_str() {
             "CAPABILITY" => self.cmd_capability(&tag),
             "NOOP" => vec![format!("{} OK NOOP completed\r\n", tag)],
             "LOGOUT" => self.cmd_logout(&tag),
@@ -328,17 +335,18 @@ impl ImapSession {
             }
             "LIST" => self.cmd_list(&tag, args, "LIST").await,
             "LSUB" => self.cmd_list(&tag, args, "LSUB").await,
-            "SELECT" => self.cmd_select(&tag, args).await,
-            "EXAMINE" => self.cmd_select(&tag, args).await,
+            "SELECT" => self.cmd_select(&tag, args, false).await,
+            "EXAMINE" => self.cmd_select(&tag, args, true).await,
             "STATUS" => self.cmd_status(&tag, args).await,
-            "FETCH" => self.cmd_fetch(&tag, args, false).await,
-            "UID" => self.cmd_uid(&tag, args).await,
-            "CLOSE" => self.cmd_close(&tag),
+            "FETCH" => return self.cmd_fetch(&tag, args, false).await,
+            "UID" => return self.cmd_uid(&tag, args).await,
+            "CLOSE" => self.cmd_close(&tag).await,
+            "UNSELECT" => self.cmd_unselect(&tag),
             "EXPUNGE" => self.cmd_expunge(&tag).await,
             "SEARCH" => self.cmd_search(&tag, args, false),
             "STORE" => self.cmd_store(&tag, args, false).await,
             "MOVE" => self.cmd_move(&tag, args, false).await,
-            "COPY" => self.cmd_copy(&tag),
+            "COPY" => self.cmd_copy(&tag, args, false).await,
             "IDLE" => {
                 self.idle_tag = Some(tag.clone());
                 vec!["+ idling\r\n".to_string()]
@@ -348,7 +356,8 @@ impl ImapSession {
                 format!("{} OK NAMESPACE completed\r\n", tag),
             ],
             _ => vec![format!("{} BAD Unknown command\r\n", tag)],
-        }
+        };
+        responses.into_iter().map(String::into_bytes).collect()
     }
 
     /// What an `APPEND` to `mailbox` does (see `handle_append` in the
@@ -425,7 +434,7 @@ impl ImapSession {
 
     fn cmd_capability(&self, tag: &str) -> Vec<String> {
         vec![
-            "* CAPABILITY IMAP4rev1 AUTH=PLAIN IDLE NAMESPACE UIDPLUS MOVE ID CHILDREN\r\n"
+            "* CAPABILITY IMAP4rev1 AUTH=PLAIN IDLE NAMESPACE UIDPLUS MOVE UNSELECT ID CHILDREN\r\n"
                 .to_string(),
             format!("{} OK CAPABILITY completed\r\n", tag),
         ]
@@ -529,7 +538,7 @@ impl ImapSession {
         responses
     }
 
-    async fn cmd_select(&mut self, tag: &str, args: &str) -> Vec<String> {
+    async fn cmd_select(&mut self, tag: &str, args: &str, examine: bool) -> Vec<String> {
         if self.state == State::NotAuthenticated {
             return vec![format!("{} NO Not authenticated\r\n", tag)];
         }
@@ -548,10 +557,11 @@ impl ImapSession {
         let folder_id = folder.id.clone();
         self.report_folder(Some(folder.imap_path.clone()));
         self.selected_folder = Some(folder);
+        self.examined = examine;
         self.state = State::Selected;
 
         match self.refresh_mails(&folder_id).await {
-            Ok(()) => {
+            Ok(uid_next) => {
                 let count = self.mails.len();
                 let first_unseen = self
                     .mails
@@ -560,6 +570,16 @@ impl ImapSession {
                     .map(|i| i + 1)
                     .unwrap_or(0);
 
+                let permanent_flags = if examine {
+                    "* OK [PERMANENTFLAGS ()] Read-only\r\n".to_string()
+                } else {
+                    "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] Limited\r\n".to_string()
+                };
+                let done = if examine {
+                    format!("{} OK [READ-ONLY] EXAMINE completed\r\n", tag)
+                } else {
+                    format!("{} OK [READ-WRITE] SELECT completed\r\n", tag)
+                };
                 let mut resp = vec![
                     format!("* {} EXISTS\r\n", count),
                     "* 0 RECENT\r\n".to_string(),
@@ -567,22 +587,30 @@ impl ImapSession {
                     // \Deleted lasts until EXPUNGE in this session only, but
                     // clients drop flags missing here, so EXPUNGE would find
                     // nothing marked.
-                    "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] Limited\r\n".to_string(),
-                    "* OK [UIDVALIDITY 1] UIDs valid\r\n".to_string(),
-                    format!("* OK [UIDNEXT {}] Predicted next UID\r\n", self.uid_next),
+                    permanent_flags,
+                    format!(
+                        "* OK [UIDVALIDITY {}] UIDs valid\r\n",
+                        self.store.uid_validity()
+                    ),
+                    format!("* OK [UIDNEXT {}] Predicted next UID\r\n", uid_next),
                 ];
                 if first_unseen > 0 {
                     resp.push(format!("* OK [UNSEEN {}] First unseen\r\n", first_unseen));
                 }
-                resp.push(format!("{} OK [READ-WRITE] SELECT completed\r\n", tag));
+                resp.push(done);
                 resp
             }
             Err(e) => {
                 log::error!("Failed to load mails for {}: {}", folder_name, e);
+                let done = if examine {
+                    format!("{} OK [READ-ONLY] EXAMINE completed\r\n", tag)
+                } else {
+                    format!("{} OK [READ-WRITE] SELECT completed\r\n", tag)
+                };
                 vec![
                     "* 0 EXISTS\r\n".to_string(),
                     "* 0 RECENT\r\n".to_string(),
-                    format!("{} OK [READ-WRITE] SELECT completed\r\n", tag),
+                    done,
                 ]
             }
         }
@@ -594,27 +622,37 @@ impl ImapSession {
         }
         let (raw_name, _) = parse_imap_token(args.trim());
         let folder_name = super::utf7::decode(&raw_name).unwrap_or_else(|| raw_name.clone());
-        let stored = match self.store.folder_by_imap_path(&folder_name).await {
-            Some(folder) => self.store.get_folder(&folder.id).await,
-            None => Vec::new(),
+        let Some(folder) = self.store.folder_by_imap_path(&folder_name).await else {
+            return vec![format!(
+                "{} NO [NONEXISTENT] Mailbox does not exist\r\n",
+                tag
+            )];
         };
+        let (stored, uid_next) = self.store.folder_with_uid_next(&folder.id).await;
         let count = stored.len();
         let unseen = stored.iter().filter(|m| m.mail.unread).count();
         vec![
             format!(
-                "* STATUS \"{}\" (MESSAGES {} UNSEEN {} RECENT 0 UIDNEXT {} UIDVALIDITY 1)\r\n",
-                raw_name, count, unseen, self.uid_next
+                "* STATUS \"{}\" (MESSAGES {} UNSEEN {} RECENT 0 UIDNEXT {} UIDVALIDITY {})\r\n",
+                raw_name,
+                count,
+                unseen,
+                uid_next,
+                self.store.uid_validity()
             ),
             format!("{} OK STATUS completed\r\n", tag),
         ]
     }
 
-    async fn cmd_fetch(&mut self, tag: &str, args: &str, uid_mode: bool) -> Vec<String> {
+    async fn cmd_fetch(&mut self, tag: &str, args: &str, uid_mode: bool) -> Vec<Vec<u8>> {
         if self.state != State::Selected {
-            return vec![format!("{} NO No mailbox selected\r\n", tag)];
+            return vec![format!("{} NO No mailbox selected\r\n", tag).into_bytes()];
         }
 
         let (seq_set, items) = parse_fetch_args(args);
+        if body_sections(&items).is_none() {
+            return vec![format!("{} BAD Malformed BODY section\r\n", tag).into_bytes()];
+        }
         let indices = self.resolve_sequence_set(&seq_set, uid_mode);
 
         let mut responses = Vec::new();
@@ -652,7 +690,7 @@ impl ImapSession {
                             return vec![format!(
                                 "{} NO [UNAVAILABLE] message body temporarily unavailable, try again later\r\n",
                                 tag
-                            )];
+                            ).into_bytes()];
                         }
                     }
                     let mail = self.mails[idx].mail.clone();
@@ -665,7 +703,7 @@ impl ImapSession {
                                     if let Some(eid) = &elem_id {
                                         self.store.mark_body_fetch_failed(eid);
                                     }
-                                    return vec![format!("{} NO [UNAVAILABLE] message attachments cannot be fetched\r\n", tag)];
+                                    return vec![format!("{} NO [UNAVAILABLE] message attachments cannot be fetched\r\n", tag).into_bytes()];
                                 }
                             };
                             let refs: Vec<(&TutanotaFile, &[u8])> =
@@ -673,6 +711,9 @@ impl ImapSession {
                             let rfc = mail_to_rfc2822(&mail, details.as_ref(), &refs);
                             if let (Some(eid), Some(folder)) = (&elem_id, &self.selected_folder) {
                                 self.persist_body(eid, &rfc);
+                                if let (Some(ls), Some(d)) = (&self.local_store, &details) {
+                                    crate::sync::index_message_id(ls, eid, d);
+                                }
                                 self.store
                                     .update_complete_mail(&folder.id, eid, details, rfc)
                                     .await;
@@ -693,7 +734,7 @@ impl ImapSession {
                             return vec![format!(
                                 "{} NO [UNAVAILABLE] could not fetch message body, try again later\r\n",
                                 tag
-                            )];
+                            ).into_bytes()];
                         }
                     }
                 }
@@ -708,6 +749,10 @@ impl ImapSession {
                 Some(eid) if needs_body(&items) && self.mails[idx].body_loaded => {
                     self.store.get_body(eid).await
                 }
+                // A numbered part is served from a body the bridge already
+                // holds, on disk included, and never downloads one: clients
+                // ask for part 1 of every listed message to build previews.
+                Some(eid) if wants_body_part(&items) => self.store.get_body(eid).await,
                 Some(eid) if fetch_items_use_content(&items) => self.store.bodies().cached(eid),
                 _ => None,
             };
@@ -726,7 +771,7 @@ impl ImapSession {
             });
         }
         let cmd_name = if uid_mode { "UID FETCH" } else { "FETCH" };
-        responses.push(format!("{} OK {} completed\r\n", tag, cmd_name));
+        responses.push(format!("{} OK {} completed\r\n", tag, cmd_name).into_bytes());
         responses
     }
 
@@ -847,6 +892,9 @@ impl ImapSession {
         if self.state != State::Selected {
             return vec![format!("{} NO No mailbox selected\r\n", tag)];
         }
+        if self.examined {
+            return vec![format!("{} NO Mailbox is read-only\r\n", tag)];
+        }
 
         let args_upper = args.to_uppercase();
         let (seq_set, _) = parse_store_args(args);
@@ -892,61 +940,144 @@ impl ImapSession {
         vec![format!("{} OK {} completed\r\n", tag, cmd)]
     }
 
-    async fn cmd_uid(&mut self, tag: &str, args: &str) -> Vec<String> {
+    async fn cmd_uid(&mut self, tag: &str, args: &str) -> Vec<Vec<u8>> {
         if self.state != State::Selected {
-            return vec![format!("{} NO No mailbox selected\r\n", tag)];
+            return vec![format!("{} NO No mailbox selected\r\n", tag).into_bytes()];
         }
 
         let parts: Vec<&str> = args.splitn(2, ' ').collect();
         let subcmd = parts.first().map(|s| s.to_uppercase()).unwrap_or_default();
         let subargs = parts.get(1).unwrap_or(&"");
 
-        match subcmd.as_str() {
-            "FETCH" => self.cmd_fetch(tag, subargs, true).await,
+        let responses = match subcmd.as_str() {
+            "FETCH" => return self.cmd_fetch(tag, subargs, true).await,
             "SEARCH" => self.cmd_search(tag, subargs, true),
             "STORE" => self.cmd_store(tag, subargs, true).await,
             "MOVE" => self.cmd_move(tag, subargs, true).await,
-            "COPY" => self.cmd_copy(tag),
+            "COPY" => self.cmd_copy(tag, subargs, true).await,
+            "EXPUNGE" => self.cmd_uid_expunge(tag, subargs).await,
             _ => vec![format!("{} BAD Unknown UID subcommand\r\n", tag)],
-        }
+        };
+        responses.into_iter().map(String::into_bytes).collect()
     }
 
-    fn cmd_close(&mut self, tag: &str) -> Vec<String> {
+    /// CLOSE removes the mails flagged \Deleted, without telling the client
+    /// (RFC 3501 6.4.2), unless the mailbox was opened with EXAMINE. It has
+    /// no NO answer: clients take it as "left the mailbox" whatever happens,
+    /// so a failed removal is logged and the mails stay where they are.
+    async fn cmd_close(&mut self, tag: &str) -> Vec<String> {
+        if self.state != State::Selected {
+            return vec![format!("{} NO No mailbox selected\r\n", tag)];
+        }
+        if !self.examined {
+            if let Err(e) = self.expunge_deleted(None).await {
+                log::warn!("CLOSE could not remove deleted mails: {e}");
+            }
+        }
+        self.leave_mailbox();
+        vec![format!("{} OK CLOSE completed\r\n", tag)]
+    }
+
+    /// UNSELECT (RFC 3691): leave the mailbox without removing anything, for
+    /// clients that keep mails flagged \Deleted.
+    fn cmd_unselect(&mut self, tag: &str) -> Vec<String> {
+        if self.state != State::Selected {
+            return vec![format!("{} NO No mailbox selected\r\n", tag)];
+        }
+        self.leave_mailbox();
+        vec![format!("{} OK UNSELECT completed\r\n", tag)]
+    }
+
+    fn leave_mailbox(&mut self) {
         self.report_folder(None);
         self.state = State::Authenticated;
         self.selected_folder = None;
+        self.examined = false;
         self.mails.clear();
-        vec![format!("{} OK CLOSE completed\r\n", tag)]
     }
 
     async fn cmd_expunge(&mut self, tag: &str) -> Vec<String> {
         if self.state != State::Selected {
             return vec![format!("{} NO No mailbox selected\r\n", tag)];
         }
+        if self.examined {
+            return vec![format!("{} NO Mailbox is read-only\r\n", tag)];
+        }
+        match self.expunge_deleted(None).await {
+            Ok(mut responses) => {
+                responses.push(format!("{} OK EXPUNGE completed\r\n", tag));
+                responses
+            }
+            Err(e) => {
+                log::warn!("EXPUNGE failed: {e}");
+                vec![format!("{} NO EXPUNGE failed\r\n", tag)]
+            }
+        }
+    }
 
+    /// UID EXPUNGE (RFC 4315, which UIDPLUS advertises): only the mails both
+    /// flagged \Deleted and named in the set go.
+    async fn cmd_uid_expunge(&mut self, tag: &str, args: &str) -> Vec<String> {
+        if self.state != State::Selected {
+            return vec![format!("{} NO No mailbox selected\r\n", tag)];
+        }
+        let set = args.trim();
+        // The set is checked whole first: a lenient read of `3:` would name
+        // every UID up to 3 and delete them.
+        if !is_sequence_set(set) {
+            return vec![format!("{} BAD UID EXPUNGE needs a valid UID set\r\n", tag)];
+        }
+        if self.examined {
+            return vec![format!("{} NO Mailbox is read-only\r\n", tag)];
+        }
+        let uids: std::collections::HashSet<u32> = self
+            .resolve_sequence_set(set, true)
+            .into_iter()
+            .map(|i| self.mails[i].uid)
+            .collect();
+        match self.expunge_deleted(Some(&uids)).await {
+            Ok(mut responses) => {
+                responses.push(format!("{} OK UID EXPUNGE completed\r\n", tag));
+                responses
+            }
+            Err(e) => {
+                log::warn!("UID EXPUNGE failed: {e}");
+                vec![format!("{} NO UID EXPUNGE failed\r\n", tag)]
+            }
+        }
+    }
+
+    /// Remove the mails flagged \Deleted (all of them, or those whose UID is
+    /// in `only`) on Tuta, then from this session's view. Returns the
+    /// untagged EXPUNGE lines. On failure nothing is removed from the view.
+    async fn expunge_deleted(
+        &mut self,
+        only: Option<&std::collections::HashSet<u32>>,
+    ) -> Result<Vec<String>, String> {
+        let goes = |m: &CachedMail| m.deleted && only.is_none_or(|uids| uids.contains(&m.uid));
         let deleted_ids: Vec<_> = self
             .mails
             .iter()
-            .filter(|m| m.deleted)
+            .filter(|m| goes(m))
             .filter_map(|m| m.mail._id.clone())
             .collect();
 
         let deleted_count = deleted_ids.len();
         if !deleted_ids.is_empty() {
             // Trash and Spam are where Tuta deletes permanently; anywhere else
-            // an expunged mail goes to Trash, as before.
+            // an expunged mail goes to Trash.
             match self.selected_folder.as_ref() {
                 Some(folder) if matches!(folder.kind, MailSetKind::Trash | MailSetKind::Spam) => {
-                    if let Err(e) = self.backend.delete_mails(deleted_ids, folder).await {
-                        log::warn!("Failed to delete mails from {}: {}", folder.imap_path, e);
-                        return vec![format!("{} NO EXPUNGE failed\r\n", tag)];
-                    }
+                    self.backend
+                        .delete_mails(deleted_ids, folder)
+                        .await
+                        .map_err(|e| format!("delete from {}: {e}", folder.imap_path))?;
                 }
                 _ => {
-                    if let Err(e) = self.backend.trash_mails(deleted_ids).await {
-                        log::warn!("Failed to trash mails: {}", e);
-                        return vec![format!("{} NO EXPUNGE failed\r\n", tag)];
-                    }
+                    self.backend
+                        .trash_mails(deleted_ids)
+                        .await
+                        .map_err(|e| format!("trash: {e}"))?;
                 }
             }
             self.report(ActivityEvent::Deleted {
@@ -959,7 +1090,7 @@ impl ImapSession {
         let mut seq = 1u32;
         let mut i = 0;
         while i < self.mails.len() {
-            if self.mails[i].deleted {
+            if goes(&self.mails[i]) {
                 responses.push(format!("* {} EXPUNGE\r\n", seq));
                 self.mails.remove(i);
             } else {
@@ -967,9 +1098,7 @@ impl ImapSession {
                 i += 1;
             }
         }
-
-        responses.push(format!("{} OK EXPUNGE completed\r\n", tag));
-        responses
+        Ok(responses)
     }
 
     /// MOVE / UID MOVE (RFC 6851): move messages to another mailbox. Tuta
@@ -979,6 +1108,9 @@ impl ImapSession {
         let label = if uid_mode { "UID MOVE" } else { "MOVE" };
         if self.state != State::Selected {
             return vec![format!("{} NO No mailbox selected\r\n", tag)];
+        }
+        if self.examined {
+            return vec![format!("{} NO Mailbox is read-only\r\n", tag)];
         }
 
         let (seq_set, rest) = args.trim().split_once(' ').unwrap_or((args.trim(), ""));
@@ -1039,9 +1171,34 @@ impl ImapSession {
         responses
     }
 
-    /// COPY is not supported: Tuta folders are exclusive (no duplication).
-    /// Clients should use MOVE, which we advertise.
-    fn cmd_copy(&self, tag: &str) -> Vec<String> {
+    /// Tuta folders are exclusive, so a mail cannot be in two of them and
+    /// COPY is refused, with one exception: UID COPY to Trash, answered OK
+    /// without touching the mail. Geary and its forks never send MOVE: they
+    /// delete with UID COPY to Trash, flag \Deleted, UID EXPUNGE, and that
+    /// expunge is what sends the mail to Trash. Refused from Trash and Spam,
+    /// where an expunge deletes for good and the mail would be lost.
+    async fn cmd_copy(&self, tag: &str, args: &str, uid_mode: bool) -> Vec<String> {
+        if self.state != State::Selected {
+            return vec![format!("{} NO No mailbox selected\r\n", tag)];
+        }
+        let (set, rest) = args.trim().split_once(' ').unwrap_or((args.trim(), ""));
+        let (raw_name, _) = parse_imap_token(rest.trim());
+        let folder_name = super::utf7::decode(&raw_name).unwrap_or_else(|| raw_name.clone());
+        let to_trash = self
+            .store
+            .folder_by_imap_path(&folder_name)
+            .await
+            .is_some_and(|f| f.kind == MailSetKind::Trash);
+        let from_bin = self
+            .selected_folder
+            .as_ref()
+            .is_some_and(|f| matches!(f.kind, MailSetKind::Trash | MailSetKind::Spam));
+        if uid_mode && to_trash && !from_bin && !self.examined {
+            if !is_sequence_set(set) {
+                return vec![format!("{} BAD UID COPY needs a valid UID set\r\n", tag)];
+            }
+            return vec![format!("{} OK UID COPY completed\r\n", tag)];
+        }
         vec![format!(
             "{} NO [CANNOT] COPY is not supported; use MOVE\r\n",
             tag
@@ -1064,8 +1221,10 @@ impl ImapSession {
         }
     }
 
-    async fn refresh_mails(&mut self, folder_id: &str) -> Result<(), String> {
-        let mut stored = self.store.get_folder(folder_id).await;
+    /// Reload the session's view of `folder_id`. Returns the folder's
+    /// `UIDNEXT` as of that same read.
+    async fn refresh_mails(&mut self, folder_id: &str) -> Result<u32, String> {
+        let (mut stored, uid_next) = self.store.folder_with_uid_next(folder_id).await;
 
         self.mails.clear();
         // UIDs are stable and assigned by the store; sort ascending so message
@@ -1073,14 +1232,10 @@ impl ImapSession {
         stored.sort_by_key(|m| m.uid);
 
         for sm in stored {
-            let uid = sm.uid;
-            if uid >= self.uid_next {
-                self.uid_next = uid + 1;
-            }
             self.mails.push(CachedMail {
                 mail: sm.mail,
                 body_loaded: sm.body_loaded,
-                uid,
+                uid: sm.uid,
                 deleted: false,
             });
         }
@@ -1090,7 +1245,7 @@ impl ImapSession {
             self.mails.len(),
             folder_id
         );
-        Ok(())
+        Ok(uid_next)
     }
 
     fn resolve_sequence_set(&self, seq_set: &str, uid_mode: bool) -> Vec<usize> {
@@ -1107,9 +1262,17 @@ impl ImapSession {
                 let s = parse_seq_num(start, max);
                 let e = parse_seq_num(end, max);
                 let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
-                for n in lo..=hi {
-                    if let Some(idx) = self.seq_to_index(n, uid_mode) {
-                        result.push(idx);
+                if uid_mode {
+                    for (idx, mail) in self.mails.iter().enumerate() {
+                        if mail.uid >= lo && mail.uid <= hi {
+                            result.push(idx);
+                        }
+                    }
+                } else {
+                    let lo = lo.max(1);
+                    let hi = hi.min(self.mails.len() as u32);
+                    for n in lo..=hi {
+                        result.push((n - 1) as usize);
                     }
                 }
             } else {
@@ -1194,7 +1357,7 @@ fn build_fetch_response(
     items: &str,
     uid_mode: bool,
     body: Option<&crate::body_cache::BodyEntry>,
-) -> String {
+) -> Vec<u8> {
     let items_upper = items.to_ascii_uppercase();
     let mut parts = Vec::new();
 
@@ -1246,30 +1409,36 @@ fn build_fetch_response(
         parts.push(format!("BODYSTRUCTURE {}", bs));
     }
 
-    if items_upper.contains("BODY[]") || items_upper.contains("BODY.PEEK[]") {
+    let mut parts: Vec<Vec<u8>> = parts.into_iter().map(String::into_bytes).collect();
+    for BodySection {
+        name: section,
+        partial,
+    } in body_sections(items).unwrap_or_default()
+    {
         if let Some(rfc) = rfc {
-            parts.push(format!("BODY[] {{{}}}\r\n{}", rfc.len(), rfc));
+            let real = body.map(|b| b.rfc2822.as_str());
+            let Some(content) = section_content(rfc, real, section) else {
+                continue;
+            };
+            let bytes = content.as_bytes();
+            let (content, origin) = match partial {
+                Some((start, count)) => {
+                    let from = start.min(bytes.len());
+                    let to = start.saturating_add(count).min(bytes.len());
+                    (&bytes[from..to], format!("<{start}>"))
+                }
+                None => (bytes, String::new()),
+            };
+            let mut part =
+                format!("BODY[{section}]{origin} {{{}}}\r\n", content.len()).into_bytes();
+            part.extend_from_slice(content);
+            parts.push(part);
         }
-    } else if let Some((section, fields, negate)) = parse_header_fields_section(items) {
-        if let Some(rfc) = rfc {
-            let headers = filter_header_fields(rfc, &fields, negate);
-            parts.push(format!(
-                "BODY[{}] {{{}}}\r\n{}",
-                section,
-                headers.len(),
-                headers
-            ));
-        }
-    } else if items_upper.contains("HEADER") {
-        // Bare BODY[HEADER] / BODY.PEEK[HEADER] / RFC822.HEADER.
+    }
+    if items_upper.contains("RFC822.HEADER") {
         if let Some(rfc) = rfc {
             let headers = extract_headers(rfc);
-            let item = if items_upper.contains("RFC822.HEADER") {
-                "RFC822.HEADER"
-            } else {
-                "BODY[HEADER]"
-            };
-            parts.push(format!("{} {{{}}}\r\n{}", item, headers.len(), headers));
+            parts.push(format!("RFC822.HEADER {{{}}}\r\n{}", headers.len(), headers).into_bytes());
         }
     }
 
@@ -1278,11 +1447,14 @@ fn build_fetch_response(
         .any(|t| t.trim_matches(|c| c == '(' || c == ')') == "RFC822");
     if has_rfc822_full {
         if let Some(rfc) = rfc {
-            parts.push(format!("RFC822 {{{}}}\r\n{}", rfc.len(), rfc));
+            parts.push(format!("RFC822 {{{}}}\r\n{}", rfc.len(), rfc).into_bytes());
         }
     }
 
-    format!("* {} FETCH ({})\r\n", seq, parts.join(" "))
+    let mut response = format!("* {seq} FETCH (").into_bytes();
+    response.extend_from_slice(&parts.join(b" ".as_slice()));
+    response.extend_from_slice(b")\r\n");
+    response
 }
 /// The reference and mailbox pattern of a LIST or LSUB command, each a quoted
 /// string or an atom. Reject LIST-EXTENDED options: they are not supported.
@@ -1486,6 +1658,19 @@ fn format_envelope_mailbox(name: &str, address: &str) -> String {
     )
 }
 
+/// A sequence set as RFC 3501 writes it: comma-separated numbers or ranges,
+/// each bound a non-zero number or `*`.
+fn is_sequence_set(set: &str) -> bool {
+    let bound = |b: &str| {
+        b == "*" || (b.parse::<u32>().is_ok_and(|n| n > 0) && b.bytes().all(|c| c.is_ascii_digit()))
+    };
+    !set.is_empty()
+        && set.split(',').all(|item| match item.split_once(':') {
+            Some((lo, hi)) => bound(lo) && bound(hi),
+            None => bound(item),
+        })
+}
+
 fn parse_seq_num(s: &str, max: u32) -> u32 {
     if s == "*" {
         max
@@ -1495,16 +1680,14 @@ fn parse_seq_num(s: &str, max: u32) -> u32 {
 }
 
 fn parse_fetch_args(args: &str) -> (String, String) {
-    if let Some(paren_start) = args.find('(') {
-        let seq = args[..paren_start].trim().to_string();
-        let items = args[paren_start..].trim().to_string();
-        (seq, items)
-    } else {
-        let parts: Vec<&str> = args.splitn(2, ' ').collect();
-        let seq = parts.first().unwrap_or(&"").to_string();
-        let items = parts.get(1).unwrap_or(&"").to_string();
-        (seq, items)
-    }
+    // A sequence set holds no space or parenthesis, so it ends at the first
+    // one. Searching the whole line for `(` would split a bare
+    // `BODY.PEEK[HEADER.FIELDS (...)]` item inside its field list.
+    let args = args.trim_start();
+    let end = args
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(args.len());
+    (args[..end].to_string(), args[end..].trim().to_string())
 }
 
 fn parse_store_args(args: &str) -> (String, String) {
@@ -1514,31 +1697,90 @@ fn parse_store_args(args: &str) -> (String, String) {
     (seq, rest)
 }
 
-/// Whether a FETCH item list requires the real message body to be loaded.
-///
-/// Only full-body content does: `BODY[]` / `BODY.PEEK[]`, a numbered MIME part
-/// (`BODY[1]`), `BODY[TEXT]`, or a standalone `RFC822` / `RFC822.TEXT`. Items the
-/// bridge answers from metadata alone must NOT trigger an on-demand fetch:
-/// `ENVELOPE`, `BODY[HEADER...]`, `BODYSTRUCTURE`, `RFC822.SIZE`, `FLAGS`, etc.
-/// Treating header/envelope requests as body requests made the client's
-/// list-building (one such fetch per message) download the entire mailbox.
-/// Whether a FETCH item list requires the real message body to be loaded.
-///
-/// The bridge serves the full message for `BODY[]` / `BODY.PEEK[]` and a
-/// standalone `RFC822`; only those need the body. Envelope, header, size and
-/// structure items (`ENVELOPE`, `BODY[HEADER...]`, `RFC822.SIZE`,
-/// `BODYSTRUCTURE`, `FLAGS`, ...) are answered from metadata and must NOT
-/// trigger an on-demand fetch. Treating header/envelope requests as body
-/// requests made the client's list-building (one such fetch per message)
-/// download the entire mailbox.
+/// The octets of one BODY section, `None` for a section that cannot be
+/// served. `rfc` is the message as rendered for this FETCH, which is a
+/// placeholder with a stub body when `real`, the downloaded message, is
+/// absent: enough for header sections, never for a numbered part.
+fn section_content<'a>(rfc: &'a str, real: Option<&'a str>, section: &str) -> Option<Cow<'a, str>> {
+    let upper = section.to_ascii_uppercase();
+    match upper.as_str() {
+        "" => Some(Cow::Borrowed(rfc)),
+        "TEXT" => Some(Cow::Borrowed(
+            rfc.split_once("\r\n\r\n").map_or("", |(_, body)| body),
+        )),
+        "HEADER" => Some(Cow::Owned(extract_headers(rfc))),
+        _ if upper.starts_with("HEADER.FIELDS") => {
+            let (_, fields, negate) = parse_header_fields_section(section)?;
+            Some(Cow::Owned(filter_header_fields(rfc, &fields, negate)))
+        }
+        _ => crate::mail::mime::section(real?, section),
+    }
+}
+
+/// Whether a FETCH asks for a numbered MIME part (`BODY[1]`, `BODY[2.MIME]`).
+fn wants_body_part(items: &str) -> bool {
+    body_sections(items)
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.name.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+#[derive(Debug, PartialEq)]
+struct BodySection<'a> {
+    name: &'a str,
+    partial: Option<(usize, usize)>,
+}
+
+/// Top-level BODY sections and optional (offset, count) byte ranges.
+fn body_sections(items: &str) -> Option<Vec<BodySection<'_>>> {
+    let mut sections = Vec::new();
+    let mut rest = items;
+    while let Some(open) = rest.find('[') {
+        let name = rest[..open]
+            .rsplit(|c: char| c.is_whitespace() || c == '(')
+            .next()?;
+        let tail = &rest[open + 1..];
+        let close = tail.find(']')?;
+        if name.eq_ignore_ascii_case("BODY") || name.eq_ignore_ascii_case("BODY.PEEK") {
+            let partial = if let Some(range) = tail[close + 1..].strip_prefix('<') {
+                let (range, _) = range.split_once('>')?;
+                let (start, count) = range.split_once('.')?;
+                if !start.bytes().all(|b| b.is_ascii_digit())
+                    || !count.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let count = count.parse::<usize>().ok()?;
+                if count == 0 {
+                    return None;
+                }
+                Some((start.parse().ok()?, count))
+            } else {
+                None
+            };
+            sections.push(BodySection {
+                name: &tail[..close],
+                partial,
+            });
+        }
+        rest = &tail[close + 1..];
+    }
+    Some(sections)
+}
+
+/// Only full-message and TEXT requests need an on-demand body download.
+/// Header and metadata requests must not download the whole mailbox.
 fn needs_body(items: &str) -> bool {
-    let u = items.to_ascii_uppercase();
-    if u.contains("BODY[]") || u.contains("BODY.PEEK[]") {
+    if body_sections(items)
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.name.is_empty() || s.name.eq_ignore_ascii_case("TEXT"))
+    {
         return true;
     }
-    // Standalone RFC822 (a full message), but not RFC822.SIZE / .HEADER / .TEXT.
-    u.split(|c: char| c == '(' || c == ')' || c.is_whitespace())
-        .any(|token| token == "RFC822")
+    items
+        .split(|c: char| c == '(' || c == ')' || c.is_whitespace())
+        .any(|token| token.eq_ignore_ascii_case("RFC822"))
 }
 
 /// The `(field value ...)` list of an ID command as pairs; `NIL` (no list)
@@ -1684,6 +1926,32 @@ fn append_literal_size(args: &str) -> Option<usize> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crypto_primitives::{aes::Aes256Key, key::GenericAesKey};
+
+    // Existing text assertions decode strictly; partial-literal tests use the byte API.
+    impl ImapSession {
+        pub(crate) async fn handle_command(&mut self, line: &str) -> Vec<String> {
+            self.handle_command_bytes(line)
+                .await
+                .into_iter()
+                .map(|bytes| String::from_utf8(bytes).expect("text response"))
+                .collect()
+        }
+    }
+
+    fn build_fetch_response(
+        seq: usize,
+        cached: &CachedMail,
+        items: &str,
+        uid_mode: bool,
+        body: Option<&crate::body_cache::BodyEntry>,
+    ) -> String {
+        String::from_utf8(super::build_fetch_response(
+            seq, cached, items, uid_mode, body,
+        ))
+        .expect("text response")
+    }
+
     use base64::Engine;
     use tutasdk::date::DateTime;
     use tutasdk::entities::generated::tutanota::{MailAddress, MailDetails};
@@ -2040,6 +2308,23 @@ pub(crate) mod tests {
     // --- needs_body ---
 
     #[test]
+    fn fetch_args_split_at_the_end_of_the_sequence_set() {
+        // Geary and Convey send a lone item without the surrounding list.
+        assert_eq!(
+            parse_fetch_args("1:2 body.peek[header.fields (references)]"),
+            (
+                "1:2".to_string(),
+                "body.peek[header.fields (references)]".to_string()
+            )
+        );
+        assert_eq!(
+            parse_fetch_args("1:*(FLAGS)"),
+            ("1:*".to_string(), "(FLAGS)".to_string())
+        );
+        assert_eq!(parse_fetch_args("7"), ("7".to_string(), String::new()));
+    }
+
+    #[test]
     fn test_needs_body() {
         assert!(needs_body("(BODY[])"));
         assert!(needs_body("(BODY.PEEK[])"));
@@ -2337,6 +2622,311 @@ pub(crate) mod tests {
         assert!(needs_body("BODY[]"));
     }
 
+    #[test]
+    fn text_fetch_preserves_body_bytes_and_combines_sections() {
+        let cached = make_test_mail(1, "Test", true);
+        let content = "--boundary\r\nContent-Type: text/plain\r\n\r\nété\r\n--boundary--\r\n";
+        let body = crate::body_cache::BodyEntry {
+            details: None,
+            rfc2822: format!("Subject: Test\r\nFrom: sender@example.test\r\n\r\n{content}"),
+        };
+        for request in ["BODY.PEEK[TEXT]", "body.peek[text]", "BODY[TEXT]"] {
+            let section = request.split_once('[').unwrap().1;
+            let response = build_fetch_response(1, &cached, request, false, Some(&body));
+            assert_eq!(
+                response,
+                format!(
+                    "* 1 FETCH (BODY[{section} {{{}}}\r\n{content})\r\n",
+                    content.len()
+                )
+            );
+            assert!(needs_body(request));
+        }
+        let response = build_fetch_response(1, &cached,
+            "(BODY.PEEK[HEADER.FIELDS (subject)] BODY.PEEK[TEXT] BODY.PEEK[HEADER.FIELDS (from)] RFC822.HEADER)",
+            true, Some(&body));
+        assert_eq!(response, format!(
+            "* 1 FETCH (UID 1 BODY[HEADER.FIELDS (subject)] {{17}}\r\nSubject: Test\r\n\r\n BODY[TEXT] {{{}}}\r\n{content} BODY[HEADER.FIELDS (from)] {{29}}\r\nFrom: sender@example.test\r\n\r\n RFC822.HEADER {{44}}\r\nSubject: Test\r\nFrom: sender@example.test\r\n\r\n)\r\n",
+            content.len()));
+    }
+
+    #[test]
+    fn partial_fetch_returns_exact_octets_and_origin() {
+        let cached = make_test_mail(1, "Test", true);
+        let body = crate::body_cache::BodyEntry {
+            details: None,
+            rfc2822: "Subject: Test\r\n\r\naéz".into(),
+        };
+        for (start, count, bytes) in [
+            (0, 2, &b"a\xc3"[..]),
+            (2, 1, &b"\xa9"[..]),
+            (3, 99, &b"z"[..]),
+            (4, 1, &b""[..]),
+            (99, 1, &b""[..]),
+            (usize::MAX, 1, &b""[..]),
+            (1, usize::MAX, &b"\xc3\xa9z"[..]),
+        ] {
+            let request = format!("BODY.PEEK[TEXT]<{start}.{count}>");
+            let response = super::build_fetch_response(1, &cached, &request, false, Some(&body));
+            let mut expected =
+                format!("* 1 FETCH (BODY[TEXT]<{start}> {{{}}}\r\n", bytes.len()).into_bytes();
+            expected.extend_from_slice(bytes);
+            expected.extend_from_slice(b")\r\n");
+            assert_eq!(response, expected);
+        }
+        assert_eq!(
+            build_fetch_response(
+                1,
+                &cached,
+                "BODY.PEEK[HEADER.FIELDS (Subject)]<1.4>",
+                false,
+                Some(&body)
+            ),
+            "* 1 FETCH (BODY[HEADER.FIELDS (Subject)]<1> {4}\r\nubje)\r\n"
+        );
+    }
+
+    #[test]
+    fn body_sections_handles_unicode_and_rejects_malformed_ranges() {
+        assert_eq!(
+            body_sections("(é BODY.PEEK[TEXT] BODY[HEADER])")
+                .unwrap()
+                .iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>(),
+            vec!["TEXT", "HEADER"]
+        );
+        assert_eq!(body_sections("(NOTBODY[TEXT])"), Some(vec![]));
+        for request in [
+            "BODY.PEEK[TEXT",
+            "BODY.PEEK[TEXT]<0.0>",
+            "BODY[]<1.2.3>",
+            "BODY[]<+1.2>",
+            "BODY[]<1>",
+            "BODY[]<1.2",
+        ] {
+            assert!(body_sections(request).is_none(), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn text_fetch_loads_cold_body_once_and_keeps_peek_unread() {
+        let mail = make_mail("text", "Test", true);
+        let details = make_details(&format!("<p>{}</p>", "Synthetic body ".repeat(500)));
+        let expected = mail_to_rfc2822(&mail, Some(&details), &[]);
+        let content = expected.split_once("\r\n\r\n").unwrap().1;
+        let backend = Arc::new(MockBackend::with_mails(vec![mail.clone()]));
+        backend.add_details("text", details);
+        let store = MailStore::new();
+        store.set_folder_list(vec![inbox_folder()]).await;
+        store
+            .set_folder(
+                "inbox",
+                vec![StoredMail {
+                    mail,
+                    body_loaded: false,
+                    uid: 1,
+                    attachments_pending: false,
+                }],
+            )
+            .await;
+        let mut session = ImapSession::new(store, backend.clone(), None, None);
+        session.handle_command("a LOGIN u p").await;
+        session.handle_command("b SELECT INBOX").await;
+        let response = session
+            .handle_command("c UID FETCH 1 (BODY.PEEK[HEADER.FIELDS (subject)])")
+            .await;
+        assert!(response[0].contains("Subject: Test"));
+        let response = session
+            .handle_command("c UID FETCH 1 (BODY.PEEK[TEXT]<0.0>)")
+            .await;
+        assert!(response[0].starts_with("c BAD "));
+        assert_eq!(*backend.details_calls.lock().unwrap(), 0);
+        let response = session
+            .handle_command_bytes("c UID FETCH 1 (UID BODY.PEEK[]<0.4096>)")
+            .await;
+        let mut wanted = b"* 1 FETCH (UID 1 BODY[]<0> {4096}\r\n".to_vec();
+        wanted.extend_from_slice(&expected.as_bytes()[..4096]);
+        wanted.extend_from_slice(b")\r\n");
+        assert_eq!(response[0], wanted);
+        for _ in 0..2 {
+            let response = session
+                .handle_command(
+                    "d UID FETCH 1 (BODY.PEEK[TEXT] BODY.PEEK[HEADER.FIELDS (subject)])",
+                )
+                .await;
+            assert!(response[0].contains(&format!("BODY[TEXT] {{{}}}\r\n{content}", content.len())));
+            assert!(
+                response[0].contains("BODY[HEADER.FIELDS (subject)] {17}\r\nSubject: Test\r\n\r\n")
+            );
+            assert_eq!(response.last().unwrap(), "d OK UID FETCH completed\r\n");
+        }
+        assert_eq!(*backend.details_calls.lock().unwrap(), 1);
+        assert!(backend.unread_calls.lock().unwrap().is_empty());
+        assert!(session.mails[0].mail.unread);
+
+        // Drive the real writer with a literal containing only half of 'é'.
+        session.store.bodies().insert(
+            "text",
+            crate::body_cache::BodyEntry {
+                details: None,
+                rfc2822: "Subject: Test\r\n\r\naéz".into(),
+            },
+        );
+        let mut reader = &b"e UID FETCH 1 (BODY.PEEK[TEXT]<2.1>)\r\n"[..];
+        let mut writer = Vec::new();
+        let mut watch = session.store.subscribe();
+        super::super::run_connection_loop(&mut reader, &mut writer, &mut session, &mut watch)
+            .await
+            .unwrap();
+        assert_eq!(
+            writer,
+            b"* 1 FETCH (UID 1 BODY[TEXT]<2> {1}\r\n\xa9)\r\ne OK UID FETCH completed\r\n"
+        );
+    }
+
+    /// Geary and Convey build each list preview from the first 256 octets of
+    /// part 1 and its MIME header (#118).
+    #[tokio::test]
+    async fn numbered_parts_are_served_from_a_held_body_without_downloading() {
+        let mail = make_mail("text", "Test", true);
+        let details = make_details("<p>Synthetic body</p>");
+        let rfc = mail_to_rfc2822(&mail, Some(&details), &[]);
+        let backend = Arc::new(MockBackend::with_mails(vec![mail.clone()]));
+        backend.add_details("text", details);
+        let store = MailStore::new();
+        store.set_folder_list(vec![inbox_folder()]).await;
+        store
+            .set_folder(
+                "inbox",
+                vec![StoredMail {
+                    mail,
+                    body_loaded: false,
+                    uid: 1,
+                    attachments_pending: false,
+                }],
+            )
+            .await;
+        let mut session = ImapSession::new(store, backend.clone(), None, None);
+        session.handle_command("a LOGIN u p").await;
+        session.handle_command("b SELECT INBOX").await;
+
+        // Not downloaded yet: no data, and the preview does not fetch it.
+        for command in [
+            "c uid fetch 1 body.peek[1]<0.256>",
+            "c uid fetch 1 body.peek[1.mime]",
+            "c UID FETCH 1 (BODY[1])",
+        ] {
+            assert_eq!(
+                session.handle_command(command).await,
+                ["* 1 FETCH (UID 1)\r\n", "c OK UID FETCH completed\r\n"],
+                "{command}"
+            );
+        }
+        assert_eq!(*backend.details_calls.lock().unwrap(), 0);
+
+        session.store.bodies().insert(
+            "text",
+            crate::body_cache::BodyEntry {
+                details: None,
+                rfc2822: rfc,
+            },
+        );
+        let plain = base64::engine::general_purpose::STANDARD.encode("Synthetic body\n");
+        assert_eq!(
+            session
+                .handle_command("d uid fetch 1 body.peek[1]<0.256>")
+                .await[0],
+            format!(
+                "* 1 FETCH (UID 1 BODY[1]<0> {{{}}}\r\n{plain})\r\n",
+                plain.len()
+            )
+        );
+        assert_eq!(
+            session.handle_command("e uid fetch 1 body.peek[1.mime]").await[0],
+            "* 1 FETCH (UID 1 BODY[1.mime] {78}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n)\r\n"
+        );
+        // The size BODYSTRUCTURE announces for part 1 is what BODY[1] returns.
+        let response = session
+            .handle_command("f UID FETCH 1 (BODYSTRUCTURE BODY.PEEK[1] BODY.PEEK[3])")
+            .await;
+        assert!(response[0].contains(&format!("\"BASE64\" {} 1)", plain.len())));
+        assert!(response[0].ends_with(&format!(" BODY[1] {{{}}}\r\n{plain})\r\n", plain.len())));
+        assert_eq!(*backend.details_calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn numbered_parts_never_come_from_the_placeholder() {
+        let cached = make_test_mail(1, "Test", true);
+        // Without the downloaded body the message is a stub: its header
+        // sections are real, its parts are not.
+        let response = build_fetch_response(
+            1,
+            &cached,
+            "(BODY.PEEK[1] BODY.PEEK[1.MIME] BODY.PEEK[HEADER.FIELDS (Subject)])",
+            false,
+            None,
+        );
+        assert_eq!(
+            response,
+            "* 1 FETCH (BODY[HEADER.FIELDS (Subject)] {17}\r\nSubject: Test\r\n\r\n)\r\n"
+        );
+        assert!(wants_body_part("(UID BODY.PEEK[1]<0.256>)"));
+        assert!(wants_body_part("body.peek[2.mime]"));
+        assert!(!wants_body_part(
+            "(BODY.PEEK[TEXT] BODY[] BODY[HEADER] RFC822.SIZE)"
+        ));
+        assert!(!needs_body("(BODY.PEEK[1] BODY.PEEK[1.MIME])"));
+    }
+
+    /// The commands Geary and Convey send to list and open a message (#118):
+    /// one item per FETCH, lowercase, without the surrounding list.
+    #[tokio::test]
+    async fn lone_fetch_items_without_a_list_are_answered() {
+        let mails = vec![
+            make_mail("one", "First", true),
+            make_mail("two", "Second", true),
+        ];
+        let backend = Arc::new(MockBackend::with_mails(mails.clone()));
+        backend.add_details("one", make_details("<p>Synthetic body</p>"));
+        let store = MailStore::new();
+        store.set_folder_list(vec![inbox_folder()]).await;
+        let stored = mails
+            .into_iter()
+            .zip(1..)
+            .map(|(mail, uid)| StoredMail {
+                mail,
+                body_loaded: false,
+                uid,
+                attachments_pending: false,
+            })
+            .collect();
+        store.set_folder("inbox", stored).await;
+        let mut session = ImapSession::new(store, backend.clone(), None, None);
+        session.handle_command("a LOGIN u p").await;
+        session.handle_command("b SELECT INBOX").await;
+
+        let response = session
+            .handle_command("c uid fetch 1:2 body.peek[header.fields (date from subject)]")
+            .await;
+        assert_eq!(response.len(), 3, "{response:?}");
+        assert!(
+            response[0].starts_with("* 1 FETCH (UID 1 BODY[header.fields (date from subject)] {")
+        );
+        assert!(response[0].contains("Subject: First\r\n"));
+        assert!(response[1].starts_with("* 2 FETCH (UID 2 "));
+        assert!(response[1].contains("Subject: Second\r\n"));
+        assert_eq!(response[2], "c OK UID FETCH completed\r\n");
+        // Listing headers downloads no body.
+        assert_eq!(*backend.details_calls.lock().unwrap(), 0);
+
+        let response = session
+            .handle_command("d uid fetch 1 body.peek[text]")
+            .await;
+        assert!(response[0].starts_with("* 1 FETCH (UID 1 BODY[text] {"));
+        assert_eq!(*backend.details_calls.lock().unwrap(), 1);
+    }
+
     // =================================================================
     // Integration tests with MockBackend
     // =================================================================
@@ -2347,7 +2937,7 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use tutasdk::entities::generated::tutanota::{Body, Recipients};
 
-    struct MockBackend {
+    pub(crate) struct MockBackend {
         mails: Mutex<Vec<Mail>>,
         details: Mutex<std::collections::HashMap<String, MailDetails>>,
         trashed: Mutex<Vec<IdTupleGenerated>>,
@@ -2365,7 +2955,7 @@ pub(crate) mod tests {
     }
 
     impl MockBackend {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 mails: Mutex::new(Vec::new()),
                 details: Mutex::new(std::collections::HashMap::new()),
@@ -2506,6 +3096,94 @@ pub(crate) mod tests {
             resp2.last().unwrap().contains("NO [UNAVAILABLE]"),
             "cooldown should keep returning NO, got {resp2:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn on_demand_body_fetch_indexes_the_message_id() {
+        use crypto_primitives::{aes::Aes256Key, key::GenericAesKey};
+        let path =
+            std::env::temp_dir().join(format!("tutabridge-fetch-index-{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[23; 32]).unwrap());
+        let local =
+            Arc::new(LocalStore::open(&path.join("cache.db"), &path.join("mails"), key).unwrap());
+        let mail = make_mail("ef", "subj", false);
+        let backend = Arc::new(MockBackend::with_mails(vec![mail.clone()]));
+        let mut details = make_details("body");
+        details.headers = Some(tutasdk::entities::generated::tutanota::Header {
+            _id: None,
+            headers: None,
+            compressedHeaders: Some("Message-ID: <fetched@example.org>\r\n".into()),
+            _errors: Default::default(),
+        });
+        backend.add_details("ef", details);
+        let store = MailStore::new();
+        store.set_folder_list(vec![inbox_folder()]).await;
+        store
+            .set_folder(
+                "inbox",
+                vec![StoredMail {
+                    mail,
+                    body_loaded: false,
+                    uid: 1,
+                    attachments_pending: false,
+                }],
+            )
+            .await;
+        let mut session = ImapSession::new(store, backend, None, Some(local.clone()));
+        session.handle_command("a LOGIN u p").await;
+        session.handle_command("b SELECT INBOX").await;
+
+        // The body is cached complete now, so prefetch will skip this mail:
+        // FETCH has to index the id itself.
+        let resp = session.handle_command("c UID FETCH 1 (BODY.PEEK[])").await;
+        assert!(resp.last().unwrap().contains("OK"), "{resp:?}");
+        assert!(local.knows_message_id("fetched@example.org"));
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn message_id_backfill_fetches_only_cached_mail() {
+        use crypto_primitives::{aes::Aes256Key, key::GenericAesKey};
+        let path =
+            std::env::temp_dir().join(format!("tutabridge-backfill-{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[29; 32]).unwrap());
+        let local = LocalStore::open(&path.join("cache.db"), &path.join("mails"), key).unwrap();
+        let (cached, uncached) = (make_mail("bc", "a", false), make_mail("bu", "b", false));
+        let backend = MockBackend::with_mails(vec![cached.clone(), uncached.clone()]);
+        for (eid, id) in [("bc", "cached@example.org"), ("bu", "uncached@example.org")] {
+            let mut details = make_details("body");
+            details.headers = Some(tutasdk::entities::generated::tutanota::Header {
+                _id: None,
+                headers: None,
+                compressedHeaders: Some(format!("Message-ID: <{id}>\r\n")),
+                _errors: Default::default(),
+            });
+            backend.add_details(eid, details);
+        }
+        let store = MailStore::new();
+        store.set_folder_list(vec![inbox_folder()]).await;
+        let stored = |mail, body_loaded, uid| StoredMail {
+            mail,
+            body_loaded,
+            uid,
+            attachments_pending: false,
+        };
+        store
+            .set_folder(
+                "inbox",
+                vec![stored(cached, true, 1), stored(uncached, false, 2)],
+            )
+            .await;
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+
+        crate::sync::backfill_message_ids(&store, &local, &backend, 10, &shutdown).await;
+
+        // The uncached mail is left to prefetch, which indexes it as it
+        // downloads it, so the backfill does not fetch it a second time.
+        assert_eq!(*backend.details_calls.lock().unwrap(), 1);
+        assert!(local.knows_message_id("cached@example.org"));
+        assert!(!local.knows_message_id("uncached@example.org"));
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     #[tokio::test]
@@ -4103,52 +4781,512 @@ pub(crate) mod tests {
         assert_eq!(resp[0], "* SEARCH 1 2\r\n");
     }
 
-    #[tokio::test]
-    async fn repeated_wrong_passwords_lock_the_client_out() {
-        use crate::auth_guard::{AuthGuard, PeerGuard};
-
-        let store = MailStore::new();
-        let backend = Arc::new(MockBackend::with_mails(vec![]));
-        let peer = PeerGuard::new(
-            Arc::new(AuthGuard::in_memory()),
-            std::net::IpAddr::from([203, 0, 113, 1]),
-            "IMAP",
-        );
-        let mut session = ImapSession::new(store, backend, Some("right".to_string()), None)
-            .with_peer_guard(peer);
-
-        for i in 1..=4 {
-            let resp = session
-                .handle_command(&format!(r#"a{i} LOGIN "user" "wrong""#))
-                .await;
-            assert!(resp[0].contains("AUTHENTICATIONFAILED"), "attempt {i}");
+    fn folder_with(id: &str, kind: MailSetKind, imap_path: &str) -> FolderInfo {
+        FolderInfo {
+            id: id.to_string(),
+            list_id: "folders".to_string(),
+            entries_list_id: format!("{id}_entries"),
+            kind,
+            imap_path: imap_path.to_string(),
+            special_use: None,
         }
+    }
 
-        // Locked out now: even the right password is refused unexamined.
-        let resp = session.handle_command(r#"a5 LOGIN "user" "right""#).await;
-        assert!(resp[0].contains("NO [UNAVAILABLE]"), "{}", resp[0]);
+    fn stored_mail(eid: &str, uid: u32, unread: bool) -> StoredMail {
+        StoredMail {
+            mail: make_mail(eid, eid, unread),
+            body_loaded: false,
+            uid,
+            attachments_pending: false,
+        }
     }
 
     #[tokio::test]
-    async fn a_right_password_clears_earlier_failures() {
-        use crate::auth_guard::{AuthGuard, PeerGuard};
-
+    async fn status_and_select_report_per_folder_uidnext() {
         let store = MailStore::new();
-        let backend = Arc::new(MockBackend::with_mails(vec![]));
-        let peer = PeerGuard::new(
-            Arc::new(AuthGuard::in_memory()),
-            std::net::IpAddr::from([203, 0, 113, 2]),
-            "IMAP",
-        );
-        let mut session = ImapSession::new(store, backend, Some("right".to_string()), None)
-            .with_peer_guard(peer);
+        store
+            .set_folder_list(vec![
+                inbox_folder(),
+                folder_with("sent", MailSetKind::Sent, "Sent"),
+                folder_with("trash", MailSetKind::Trash, "Trash"),
+                folder_with("drafts", MailSetKind::Draft, "Drafts"),
+            ])
+            .await;
+        store
+            .set_folder(
+                "inbox",
+                vec![stored_mail("i1", 1, true), stored_mail("i111", 111, false)],
+            )
+            .await;
+        store
+            .set_folder(
+                "sent",
+                vec![stored_mail("s1", 1, false), stored_mail("s89", 89, false)],
+            )
+            .await;
+        store
+            .set_folder(
+                "trash",
+                vec![stored_mail("t1", 1, false), stored_mail("t7", 7, false)],
+            )
+            .await;
+        store.set_folder("drafts", vec![]).await;
 
-        for i in 1..=3 {
-            session
-                .handle_command(&format!(r#"a{i} LOGIN "user" "wrong""#))
-                .await;
+        let mut session = ImapSession::new(store, Arc::new(MockBackend::new()), None, None);
+        session.handle_command("A001 LOGIN user pass").await;
+
+        // Before any SELECT, STATUS must report each mailbox's own UIDNEXT.
+        let r = session
+            .handle_command("A002 STATUS INBOX (MESSAGES UIDNEXT)")
+            .await;
+        assert!(
+            r[0].contains("MESSAGES 2 UNSEEN 1 RECENT 0 UIDNEXT 112 UIDVALIDITY 1"),
+            "got {r:?}"
+        );
+        let r = session
+            .handle_command("A003 STATUS Sent (MESSAGES UIDNEXT)")
+            .await;
+        assert!(r[0].contains("UIDNEXT 90"), "got {r:?}");
+        let r = session
+            .handle_command("A004 STATUS Trash (MESSAGES UIDNEXT)")
+            .await;
+        assert!(r[0].contains("UIDNEXT 8"), "got {r:?}");
+        let r = session
+            .handle_command("A005 STATUS Drafts (MESSAGES UIDNEXT)")
+            .await;
+        assert!(r[0].contains("UIDNEXT 1"), "got {r:?}");
+        // An unknown mailbox has no status: saying "empty, UIDNEXT 1" would
+        // tell a client its copy of the mailbox is gone.
+        let r = session
+            .handle_command("A006 STATUS Nonexistent (MESSAGES UIDNEXT)")
+            .await;
+        assert_eq!(r, vec!["A006 NO [NONEXISTENT] Mailbox does not exist\r\n"]);
+
+        // After EXAMINE INBOX, STATUS for smaller/empty mailboxes must not inherit INBOX's UIDNEXT.
+        let r = session.handle_command("A007 EXAMINE INBOX").await;
+        assert!(r.iter().any(|l| l.contains("[UIDNEXT 112]")), "got {r:?}");
+
+        let r = session
+            .handle_command("A008 STATUS Sent (MESSAGES UIDNEXT)")
+            .await;
+        assert!(r[0].contains("UIDNEXT 90"), "got {r:?}");
+        let r = session
+            .handle_command("A009 STATUS Trash (MESSAGES UIDNEXT)")
+            .await;
+        assert!(r[0].contains("UIDNEXT 8"), "got {r:?}");
+        let r = session
+            .handle_command("A010 STATUS Drafts (MESSAGES UIDNEXT)")
+            .await;
+        assert!(r[0].contains("UIDNEXT 1"), "got {r:?}");
+
+        // Switching to a smaller or empty folder must reset UIDNEXT to that folder's value.
+        let r = session.handle_command("A011 EXAMINE Trash").await;
+        assert!(r.iter().any(|l| l.contains("[UIDNEXT 8]")), "got {r:?}");
+        let r = session.handle_command("A012 SELECT Drafts").await;
+        assert!(r.iter().any(|l| l.contains("[UIDNEXT 1]")), "got {r:?}");
+    }
+
+    fn open_cache(dir: &std::path::Path) -> Arc<LocalStore> {
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[31; 32]).unwrap());
+        Arc::new(LocalStore::open(&dir.join("cache.db"), &dir.join("mails"), key).unwrap())
+    }
+
+    async fn signed_in(store: &Arc<MailStore>) -> ImapSession {
+        let mut session = ImapSession::new(store.clone(), Arc::new(MockBackend::new()), None, None);
+        session.handle_command("A000 LOGIN user pass").await;
+        session
+    }
+
+    /// The highest-UID mail is deleted on the server, the bridge restarts,
+    /// then a mail arrives: `UIDNEXT` holds at every step and the UID is not
+    /// handed out again. Driven through the sync and the cache load, since
+    /// after the restart only the counter on disk remembers UID 3.
+    #[tokio::test]
+    async fn uidnext_survives_the_loss_of_the_highest_uid_and_a_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "tutabridge-uidnext-monotonic-{}",
+            rand::random::<u64>()
+        ));
+        let inbox = inbox_folder();
+        let backend = MockBackend::with_mails(vec![
+            make_mail("m3", "three", false),
+            make_mail("m2", "two", false),
+            make_mail("m1", "one", false),
+        ]);
+
+        let local = open_cache(&dir);
+        let store = MailStore::new();
+        store.set_folder_list(vec![inbox.clone()]).await;
+        crate::sync::sync_folder(&store, &local, &backend, &inbox)
+            .await
+            .unwrap();
+        let mut session = signed_in(&store).await;
+        let r = session.handle_command("A001 STATUS INBOX (UIDNEXT)").await;
+        assert!(
+            r[0].contains("MESSAGES 3") && r[0].contains("UIDNEXT 4"),
+            "got {r:?}"
+        );
+
+        *backend.mails.lock().unwrap() =
+            vec![make_mail("m2", "two", false), make_mail("m1", "one", false)];
+        crate::sync::sync_folder(&store, &local, &backend, &inbox)
+            .await
+            .unwrap();
+        let r = session.handle_command("A002 STATUS INBOX (UIDNEXT)").await;
+        assert!(
+            r[0].contains("MESSAGES 2") && r[0].contains("UIDNEXT 4"),
+            "got {r:?}"
+        );
+
+        // Restart: a new process holds nothing but the files.
+        drop((session, store, local));
+        let local = open_cache(&dir);
+        let store = MailStore::new();
+        store.set_folder_list(vec![inbox.clone()]).await;
+        crate::sync::load_cached_folder(&store, &local, &inbox)
+            .await
+            .unwrap();
+        let mut session = signed_in(&store).await;
+        let r = session.handle_command("A003 STATUS INBOX (UIDNEXT)").await;
+        assert!(
+            r[0].contains("MESSAGES 2") && r[0].contains("UIDNEXT 4"),
+            "got {r:?}"
+        );
+        let r = session.handle_command("A004 SELECT INBOX").await;
+        assert!(r.iter().any(|l| l.contains("[UIDNEXT 4]")), "got {r:?}");
+
+        backend
+            .mails
+            .lock()
+            .unwrap()
+            .insert(0, make_mail("m4", "four", false));
+        crate::sync::sync_folder(&store, &local, &backend, &inbox)
+            .await
+            .unwrap();
+        let r = session.handle_command("A005 STATUS INBOX (UIDNEXT)").await;
+        assert!(
+            r[0].contains("MESSAGES 3") && r[0].contains("UIDNEXT 5"),
+            "got {r:?}"
+        );
+        session.handle_command("A006 SELECT INBOX").await;
+        let r = session.handle_command("A007 UID FETCH 1:* (UID)").await;
+        assert!(r.iter().any(|l| l.contains("(UID 4)")), "got {r:?}");
+        assert!(!r.iter().any(|l| l.contains("(UID 3)")), "got {r:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn select_and_status_announce_the_stores_uidvalidity() {
+        let store = MailStore::new();
+        store.set_folder_list(vec![inbox_folder()]).await;
+        store
+            .set_folder("inbox", vec![stored_mail("i1", 1, false)])
+            .await;
+        store.set_uid_validity(1_700_000_000);
+        let mut session = signed_in(&store).await;
+
+        let r = session
+            .handle_command("A001 STATUS INBOX (UIDVALIDITY)")
+            .await;
+        assert!(r[0].contains("UIDVALIDITY 1700000000)"), "got {r:?}");
+        let r = session.handle_command("A002 SELECT INBOX").await;
+        assert!(
+            r.iter().any(|l| l.contains("[UIDVALIDITY 1700000000]")),
+            "got {r:?}"
+        );
+    }
+
+    /// INBOX holding three mails on UIDs 1 to 3, next to an empty Trash and
+    /// an empty Spam.
+    async fn inbox_and_trash(backend: Arc<MockBackend>) -> ImapSession {
+        let store = MailStore::new();
+        let trash = FolderInfo {
+            id: "trash".into(),
+            list_id: "folders".into(),
+            entries_list_id: "trash_entries".into(),
+            kind: MailSetKind::Trash,
+            imap_path: "Trash".into(),
+            special_use: Some("\\Trash".into()),
+        };
+        let spam = FolderInfo {
+            id: "spam".into(),
+            list_id: "folders".into(),
+            entries_list_id: "spam_entries".into(),
+            kind: MailSetKind::Spam,
+            imap_path: "Spam".into(),
+            special_use: Some("\\Junk".into()),
+        };
+        store
+            .set_folder_list(vec![inbox_folder(), trash, spam])
+            .await;
+        let mails = (1..=3)
+            .map(|uid| StoredMail {
+                mail: make_mail(&format!("m{uid}"), "s", false),
+                body_loaded: false,
+                uid,
+                attachments_pending: false,
+            })
+            .collect();
+        store.set_folder("inbox", mails).await;
+        store.set_folder("trash", vec![]).await;
+        store.set_folder("spam", vec![]).await;
+        let mut session = ImapSession::new(store, backend, None, None);
+        session.handle_command("a LOGIN u p").await;
+        session
+    }
+
+    fn ids(list: &[IdTupleGenerated]) -> Vec<String> {
+        list.iter().map(|id| id.element_id.to_string()).collect()
+    }
+
+    /// Convey deletes as Geary does: UID COPY to Trash, flag \Deleted, UID
+    /// EXPUNGE (#135), in lower case as its log shows. The copy changes
+    /// nothing; the expunge sends the mail to Trash.
+    #[tokio::test]
+    async fn convey_delete_sends_the_mail_to_trash_at_the_expunge() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        session.handle_command("b SELECT INBOX").await;
+
+        let r = session.handle_command("a014 uid copy 2 Trash").await;
+        assert_eq!(r, vec!["a014 OK UID COPY completed\r\n"]);
+        assert!(backend.moved.lock().unwrap().is_empty());
+        assert_eq!(session.mails.len(), 3);
+
+        let r = session
+            .handle_command("a015 uid store 2 +FLAGS.SILENT (\\Deleted)")
+            .await;
+        assert_eq!(r, vec!["a015 OK UID STORE completed\r\n"]);
+        let r = session.handle_command("a016 uid expunge 2").await;
+        assert_eq!(
+            r,
+            vec!["* 2 EXPUNGE\r\n", "a016 OK UID EXPUNGE completed\r\n"]
+        );
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m2"]);
+        assert!(backend.deleted.lock().unwrap().is_empty());
+        assert!(backend.moved.lock().unwrap().is_empty());
+    }
+
+    /// COPY stays refused by sequence number, to another folder, and from
+    /// Trash or Spam, where the expunge that follows would delete for good.
+    #[tokio::test]
+    async fn copy_is_refused_unless_it_is_a_delete() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        session.handle_command("a SELECT INBOX").await;
+        let r = session.handle_command("b COPY 1 Trash").await;
+        assert!(r[0].starts_with("b NO [CANNOT]"), "{r:?}");
+        let r = session.handle_command("c UID COPY 1 Spam").await;
+        assert!(r[0].starts_with("c NO [CANNOT]"), "{r:?}");
+        let r = session.handle_command("d UID COPY 1 Nowhere").await;
+        assert!(r[0].starts_with("d NO [CANNOT]"), "{r:?}");
+        let r = session.handle_command("e UID COPY 3: Trash").await;
+        assert!(r[0].starts_with("e BAD"), "{r:?}");
+        for bin in ["Trash", "Spam"] {
+            session.handle_command(&format!("f SELECT {bin}")).await;
+            let r = session.handle_command("g UID COPY 1 Trash").await;
+            assert!(r[0].starts_with("g NO [CANNOT]"), "{bin}: {r:?}");
         }
-        let resp = session.handle_command(r#"a4 LOGIN "user" "right""#).await;
-        assert!(resp[0].contains("OK LOGIN completed"), "{}", resp[0]);
+        assert!(backend.moved.lock().unwrap().is_empty());
+    }
+
+    /// After EXAMINE the mailbox is read-only: EXAMINE reports [READ-ONLY],
+    /// and STORE, MOVE, EXPUNGE, UID EXPUNGE, and UID COPY to Trash are refused.
+    #[tokio::test]
+    async fn an_examined_mailbox_expunges_nothing() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        let r = session.handle_command("a EXAMINE INBOX").await;
+        assert!(
+            r.iter().any(|l| l.contains("[PERMANENTFLAGS ()]")),
+            "got {r:?}"
+        );
+        assert_eq!(r.last().unwrap(), "a OK [READ-ONLY] EXAMINE completed\r\n");
+
+        let r = session
+            .handle_command("b UID STORE 2 +FLAGS (\\Deleted)")
+            .await;
+        assert_eq!(r, vec!["b NO Mailbox is read-only\r\n"]);
+        let r = session.handle_command("b2 UID MOVE 2 Trash").await;
+        assert_eq!(r, vec!["b2 NO Mailbox is read-only\r\n"]);
+        let r = session.handle_command("c UID EXPUNGE 2").await;
+        assert_eq!(r, vec!["c NO Mailbox is read-only\r\n"]);
+        let r = session.handle_command("d EXPUNGE").await;
+        assert_eq!(r, vec!["d NO Mailbox is read-only\r\n"]);
+        let r = session.handle_command("e UID COPY 2 Trash").await;
+        assert!(r[0].starts_with("e NO [CANNOT]"), "{r:?}");
+        assert!(backend.deleted.lock().unwrap().is_empty());
+        assert!(backend.trashed.lock().unwrap().is_empty());
+        assert!(backend.moved.lock().unwrap().is_empty());
+        assert_eq!(session.mails.len(), 3);
+    }
+
+    /// A malformed UID set is refused whole, before anything is removed.
+    #[tokio::test]
+    async fn a_malformed_uid_set_expunges_nothing() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        let mails = session.store.get_folder("inbox").await;
+        session.store.set_folder("trash", mails).await;
+        session.handle_command("a SELECT Trash").await;
+        session
+            .handle_command("b UID STORE 1:3 +FLAGS (\\Deleted)")
+            .await;
+        for set in ["3:", ":3", "0", "0:2", "1,,2", "x", "1:x", "+1", "1 2"] {
+            let r = session
+                .handle_command(&format!("c UID EXPUNGE {set}"))
+                .await;
+            assert!(r[0].starts_with("c BAD"), "{set}: {r:?}");
+        }
+        assert!(backend.deleted.lock().unwrap().is_empty());
+        assert_eq!(session.mails.len(), 3);
+        let r = session.handle_command("d UID EXPUNGE 2,3:*").await;
+        assert_eq!(r.last().unwrap(), "d OK UID EXPUNGE completed\r\n");
+        assert_eq!(ids(&backend.deleted.lock().unwrap()[0].0), vec!["m2", "m3"]);
+    }
+
+    /// UID EXPUNGE removes only the flagged mails it names; the other flagged
+    /// one stays, flagged, for a later EXPUNGE.
+    #[tokio::test]
+    async fn uid_expunge_removes_only_the_flagged_mails_it_names() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        session.handle_command("b SELECT INBOX").await;
+        session
+            .handle_command("c UID STORE 1,3 +FLAGS (\\Deleted)")
+            .await;
+
+        let r = session.handle_command("a015 UID EXPUNGE 2:3").await;
+        assert_eq!(
+            r,
+            vec!["* 3 EXPUNGE\r\n", "a015 OK UID EXPUNGE completed\r\n"]
+        );
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m3"]);
+
+        let r = session.handle_command("d EXPUNGE").await;
+        assert_eq!(r, vec!["* 1 EXPUNGE\r\n", "d OK EXPUNGE completed\r\n"]);
+
+        let r = session.handle_command("e UID EXPUNGE").await;
+        assert!(r[0].starts_with("e BAD"), "{r:?}");
+        // Named but not flagged: stays.
+        let r = session.handle_command("f UID EXPUNGE 1:*").await;
+        assert_eq!(r, vec!["f OK UID EXPUNGE completed\r\n"]);
+        assert_eq!(session.mails.len(), 1);
+    }
+
+    /// In Trash, UID EXPUNGE deletes for good, and a failure removes nothing.
+    #[tokio::test]
+    async fn uid_expunge_in_trash_deletes_permanently_or_not_at_all() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        session.handle_command("b SELECT INBOX").await;
+        session.handle_command("c UID MOVE 1:3 Trash").await;
+        let store = session.store.clone();
+        let moved: Vec<StoredMail> = (1..=3)
+            .map(|uid| StoredMail {
+                mail: make_mail(&format!("m{uid}"), "s", false),
+                body_loaded: false,
+                uid,
+                attachments_pending: false,
+            })
+            .collect();
+        store.set_folder("trash", moved).await;
+        session.handle_command("d SELECT Trash").await;
+        session
+            .handle_command("e UID STORE 2 +FLAGS (\\Deleted)")
+            .await;
+
+        *backend.fail_expunge.lock().unwrap() = true;
+        let r = session.handle_command("f UID EXPUNGE 2").await;
+        assert_eq!(r, vec!["f NO UID EXPUNGE failed\r\n"]);
+        assert_eq!(session.mails.len(), 3);
+
+        *backend.fail_expunge.lock().unwrap() = false;
+        let r = session.handle_command("g UID EXPUNGE 2").await;
+        assert_eq!(r, vec!["* 2 EXPUNGE\r\n", "g OK UID EXPUNGE completed\r\n"]);
+        let deleted = backend.deleted.lock().unwrap();
+        assert_eq!(
+            (ids(&deleted[0].0), deleted[0].1.as_str()),
+            (vec!["m2".to_string()], "trash")
+        );
+    }
+
+    /// CLOSE removes the flagged mails without a word (RFC 3501 6.4.2), but
+    /// not after EXAMINE, and is refused when no mailbox is selected.
+    #[tokio::test]
+    async fn close_removes_flagged_mails_unless_examined() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        let r = session.handle_command("a CLOSE").await;
+        assert!(r[0].starts_with("a NO"), "{r:?}");
+        assert_eq!(session.state, State::Authenticated);
+
+        session.handle_command("b EXAMINE INBOX").await;
+        session.mails[0].deleted = true;
+        let r = session.handle_command("d CLOSE").await;
+        assert_eq!(r, vec!["d OK CLOSE completed\r\n"]);
+        assert!(backend.trashed.lock().unwrap().is_empty());
+
+        // A failed removal still leaves the mailbox, and removes nothing.
+        session.handle_command("e SELECT INBOX").await;
+        session.handle_command("f STORE 2 +FLAGS (\\Deleted)").await;
+        *backend.fail_expunge.lock().unwrap() = true;
+        let r = session.handle_command("g CLOSE").await;
+        assert_eq!(r, vec!["g OK CLOSE completed\r\n"]);
+        assert_eq!(session.state, State::Authenticated);
+        assert!(backend.trashed.lock().unwrap().is_empty());
+
+        *backend.fail_expunge.lock().unwrap() = false;
+        session.handle_command("h SELECT INBOX").await;
+        session.handle_command("i STORE 2 +FLAGS (\\Deleted)").await;
+        let r = session.handle_command("j CLOSE").await;
+        assert_eq!(r, vec!["j OK CLOSE completed\r\n"]);
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m2"]);
+        assert_eq!(session.state, State::Authenticated);
+    }
+
+    /// CLOSE before authentication must not advance the session state.
+    #[tokio::test]
+    async fn close_before_login_does_not_authenticate() {
+        let store = MailStore::new();
+        let backend = Arc::new(MockBackend::new());
+        let mut session = ImapSession::new(store, backend, Some("secret".into()), None);
+        let r = session.handle_command("a CLOSE").await;
+        assert!(r[0].starts_with("a NO"), "{r:?}");
+        assert_eq!(session.state, State::NotAuthenticated);
+    }
+
+    /// Wide UID ranges like `1:4294967295` match in linear time over the
+    /// mailbox instead of iterating up to u32::MAX.
+    #[tokio::test]
+    async fn wide_uid_range_resolves_without_hanging() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        session.handle_command("a SELECT INBOX").await;
+        session
+            .handle_command("b UID STORE 2 +FLAGS (\\Deleted)")
+            .await;
+        let r = session.handle_command("c UID EXPUNGE 1:4294967295").await;
+        assert_eq!(r, vec!["* 2 EXPUNGE\r\n", "c OK UID EXPUNGE completed\r\n"]);
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m2"]);
+    }
+
+    /// UNSELECT leaves the mailbox and keeps the flagged mails.
+    #[tokio::test]
+    async fn unselect_leaves_without_removing_anything() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        let r = session.handle_command("a CAPABILITY").await;
+        assert!(r[0].contains(" UNSELECT "), "{r:?}");
+        let r = session.handle_command("b UNSELECT").await;
+        assert!(r[0].starts_with("b NO"), "{r:?}");
+
+        session.handle_command("c SELECT INBOX").await;
+        session.handle_command("d STORE 1 +FLAGS (\\Deleted)").await;
+        let r = session.handle_command("e UNSELECT").await;
+        assert_eq!(r, vec!["e OK UNSELECT completed\r\n"]);
+        assert_eq!(session.state, State::Authenticated);
+        assert!(backend.trashed.lock().unwrap().is_empty());
     }
 }

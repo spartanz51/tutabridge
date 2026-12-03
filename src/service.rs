@@ -108,22 +108,29 @@ fn runtime_dir() -> PathBuf {
 #[derive(Clone)]
 struct Status {
     state: State,
+    // Kuro fork field, kept next to `state` and not with the fields below so
+    // upstream adding fields at the end never conflicts with it.
+    /// What the running worker is waiting for (session unlock), shown by `health`.
+    note: Option<String>,
     ports: Option<(u16, u16)>,
     certificate: Option<String>,
     address: Option<std::net::IpAddr>,
     password: Option<String>,
-    /// What the running worker is waiting for (session unlock), shown by `health`.
-    note: Option<String>,
+    /// True when `authinfo_path` is set in `config.toml`; the supervisor
+    /// leaves `password` unset so it never invokes `gpg` or serves a shadowed
+    /// `config.toml` password, and `service::password()` resolves it once.
+    authinfo_configured: bool,
 }
 impl Status {
     fn waiting(state: State) -> Self {
         Self {
             state,
+            note: None,
             ports: None,
             certificate: None,
             address: None,
             password: None,
-            note: None,
+            authinfo_configured: false,
         }
     }
 }
@@ -207,7 +214,11 @@ impl StatusServer {
                 let reply = if request == [b'p'] {
                     // Private IPC (0700 directory). Only the lock owner reads
                     // configuration; health responses never contain this value.
-                    serde_json::json!({"password":snapshot.password}).to_string()
+                    serde_json::json!({
+                        "password": snapshot.password,
+                        "authinfo": snapshot.authinfo_configured,
+                    })
+                    .to_string()
                 } else if request == [b'h'] {
                     serde_json::json!({"state":snapshot.state as i32,"reason":snapshot.state.reason(),
                     "ports":snapshot.ports,"certificate":snapshot.certificate,"address":snapshot.address,
@@ -238,7 +249,16 @@ fn configure_status() -> Status {
     if let Ok(Some(cfg)) = tutabridge_core::config::load_config() {
         status.ports = Some((cfg.imap_port, cfg.smtp_port));
         status.address = Some(cfg.bind_addr);
-        status.password = cfg.bridge_password;
+        // `configure_status` ticks every second in the supervisor loop; never
+        // invoke `gpg` or serve a `config.toml` password that `authinfo_path`
+        // may shadow.
+        status.authinfo_configured = cfg
+            .authinfo_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        status.password = (!status.authinfo_configured)
+            .then_some(cfg.bridge_password)
+            .flatten();
         status.certificate = std::fs::read_to_string(
             tutabridge_core::config::config_path().with_file_name("cert.pem"),
         )
@@ -692,24 +712,29 @@ pub fn bootstrap(init: bool) -> Result<(), State> {
     }
 }
 
+async fn resolve_password_from_config() -> anyhow::Result<String> {
+    let cfg = tutabridge_core::config::load_config().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let pw = match cfg {
+        Some(cfg) => tutabridge_core::bridge_password::resolve_async(cfg)
+            .await
+            .map_err(anyhow::Error::msg)?
+            .map(|resolved| resolved.value),
+        None => None,
+    };
+    shown(pw.context("No bridge password yet; run tutabridge init")?)
+}
+
+/// An Argon2 hash is not the password: never print it as if it were.
+fn shown(password: String) -> anyhow::Result<String> {
+    tutabridge_core::bridge_auth::reveal(password).map_err(anyhow::Error::msg)
+}
+
 /// Password is read by the volume owner, including when a bridge is running.
 pub async fn password() -> anyhow::Result<String> {
-    // An Argon2 hash is not the password: never print it as if it were.
-    fn shown(password: String) -> anyhow::Result<String> {
-        if tutabridge_core::bridge_auth::is_hashed(&password) {
-            bail!("The bridge password is stored as an Argon2 hash and cannot be shown");
-        }
-        Ok(password)
-    }
     if let Some(_lock) = Lock::acquire()? {
-        return shown(
-            tutabridge_core::config::load_config()
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .and_then(|cfg| cfg.bridge_password)
-                .context("No bridge password yet; run tutabridge init")?,
-        );
+        return resolve_password_from_config().await;
     }
-    tokio::time::timeout(Duration::from_secs(1), async {
+    let response = tokio::time::timeout(Duration::from_secs(1), async {
         let mut socket = UnixStream::connect(runtime_dir().join("health.sock"))
             .await
             .context("Volume busy; password is available only in the running service container")?;
@@ -720,15 +745,20 @@ pub async fn password() -> anyhow::Result<String> {
             bail!("Invalid service response");
         }
         let response: serde_json::Value = serde_json::from_slice(&bytes)?;
-        shown(
-            response["password"]
-                .as_str()
-                .map(str::to_owned)
-                .context("Password unavailable during initialization")?,
-        )
+        Ok::<_, anyhow::Error>(response)
     })
     .await
-    .context("Password request timed out")?
+    .context("Password request timed out")??;
+
+    if response["authinfo"].as_bool() == Some(true) {
+        return resolve_password_from_config().await;
+    }
+    shown(
+        response["password"]
+            .as_str()
+            .map(str::to_owned)
+            .context("Password unavailable during initialization")?,
+    )
 }
 
 #[cfg(test)]
@@ -1044,10 +1074,12 @@ mod tests {
         if external {
             let (_, receiver) = watch::channel(Status {
                 state: State::Starting,
+                note: None,
                 ports: Some((imap_port, smtp_port)),
                 certificate: Some(pem.clone()),
                 address: Some(address),
                 password: None,
+                authinfo_configured: false,
             });
             let _server = StatusServer::start(receiver).unwrap();
             println!("public-health-fixture-ready");

@@ -80,9 +80,11 @@ on its own, with a few focused tests. Patches that could go to Tuta come
 first, internal ones last; which is which, and their status, is tracked in
 [`SDK_UPSTREAM.md`](SDK_UPSTREAM.md).
 
+Patch 01 is gone: Tuta ships it since release 373. The others keep their
+numbers.
+
 | Patch | Adds | Why it lives in the SDK |
 |---|---|---|
-| 01 optional empty | An empty optional encrypted value is null, as in TS `CryptoMapper` | Protocol fix. |
 | 02 normalize address | `create_session` trims and lowercases the address for the salt and the session, as TS does | Fix in the SDK's own login. |
 | 03 account KDF | The passphrase key uses the KDF the salt service reports; Bcrypt is an error instead of a panic | Fix in the SDK's own login. |
 | 04 load multiple | `load_multiple`: list elements by id, 100 per request | Transport and parsing are partly private; avoids one request per mail. |
@@ -91,8 +93,8 @@ first, internal ones last; which is which, and their status, is tracked in
 | 07 parse raw | `parse_raw`: a raw JSON entity through the serializer | Inline event payloads and blob contents use the official parser. |
 | 08 interactive session | `initiate_session` and the TOTP second-factor calls | Reuses services, key derivation and session bootstrap. |
 | 09 owner session key | `decrypt_parsed` with a session key from the owning instance | Blob elements and draft details have no key of their own. |
-| 10 AEAD session reads | Decrypts AEAD v3 values with the session key and field context | Hooks the existing primitives into the entity decoder. |
-| 11 AEAD group reads | Decrypts AEAD v2 values with versioned group keys and the KDF nonce | Key resolution belongs with the key loader. |
+| 10 AEAD session reads | Decrypts AEAD v3 values with the session key and field context; a draft's details are keyed as the blob they become | Hooks the existing primitives into the entity decoder. |
+| 11 AEAD group reads | Decrypts AEAD v2 values with the instance key that a versioned group key and the KDF nonce give | Key resolution belongs with the key loader. |
 | 12 bucket instance keys | Retains keys for attachment children from their parent Mail | Decapsulation and key context remain in the SDK. |
 | 13 Android logger | Honors the `logging` feature before installing the Android logger | The CLI already owns its logger; installing a second global logger panics on first SDK initialization. |
 
@@ -102,6 +104,11 @@ SDK's public API and now lives in `crates/tuta`.
 
 AEAD **writes** are not included: they are prototyped on the
 `lab/sdk-official` branch but not validated against a real account.
+
+The AEAD reads follow Tuta's TypeScript as of release 373, which changed
+the v2 key derivation and field context. Their test vectors come from that
+TypeScript. Not read: a value whose instance key is shared through a
+permission, which only concerns instances of a group the user is not in.
 
 ## Automatic releases
 
