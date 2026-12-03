@@ -17,7 +17,7 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use log::{debug, warn};
 
@@ -205,18 +205,12 @@ fn parse_blacklist(text: &str) -> HashSet<IpAddr> {
 }
 
 fn utc_timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let (year, month, day) = crate::mail::rfc2822::days_to_ymd(secs / 86400);
-    let tod = secs % 86400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
-    )
+    use time::macros::format_description;
+    time::OffsetDateTime::now_utc()
+        .format(format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+        ))
+        .unwrap_or_default()
 }
 
 /// The guard both servers share, with its files in the config directory.
@@ -264,6 +258,7 @@ impl PeerGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     fn ip(last: u8) -> IpAddr {
         IpAddr::from([203, 0, 113, last])
