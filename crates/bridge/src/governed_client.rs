@@ -138,6 +138,75 @@ fn throttle_delay(resp: &RestResponse) -> Option<Option<u64>> {
     }
 }
 
+/// Environment switch that puts a failed response's body in the log line.
+///
+/// Off by default. Tuta answers some failures with a body that says what it
+/// objected to, but a body can quote the values the request carried, so it stays
+/// out of the log unless it is asked for. Its size is always logged, so a
+/// failure that arrives with nothing to read (Tuta's internal error: HTTP 500,
+/// `content-length: 0`) is recognisable as one.
+const LOG_ERROR_BODY_ENV: &str = "TUTABRIDGE_LOG_HTTP_ERROR_BODY";
+
+/// Longest body kept in a log line, in characters. Longer bodies are cut and the
+/// cut is marked, so a pathological one cannot flood the log.
+const MAX_LOGGED_ERROR_BODY: usize = 400;
+
+/// Whether [`LOG_ERROR_BODY_ENV`] is set, read once.
+fn log_error_body() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os(LOG_ERROR_BODY_ENV).is_some())
+}
+
+/// Header Tuta puts on its own failures, the only handle it gives for one. An
+/// internal failure carries no body at all (500, `content-length: 0`), so this
+/// id is what turns "Internal Server" into something to report or to correlate.
+const ERROR_ID_HEADER: &str = "error-id";
+
+/// The log line for a failed response, or `None` when the response is a success.
+///
+/// The server's error id goes in when it sends one. The body's length goes in
+/// whether or not its content does; the content follows only when `log_body` is
+/// set, flattened to one line and truncated to [`MAX_LOGGED_ERROR_BODY`]
+/// characters, because `log` writes one line per record and a JSON body is not
+/// one.
+fn failure_log_line(
+    method: &str,
+    url: &str,
+    response: &RestResponse,
+    log_body: bool,
+) -> Option<String> {
+    if response.status < 400 {
+        return None;
+    }
+    let mut line = format!("Tuta {method} {url} failed: HTTP {}", response.status);
+    if let Some(error_id) = response.headers.get(ERROR_ID_HEADER) {
+        line.push_str(&format!(", error id {error_id}"));
+    }
+    if let Some(body) = &response.body {
+        line.push_str(&format!(", body {} bytes", body.len()));
+        if log_body {
+            line.push_str(", ");
+            line.push_str(&one_line_body(body));
+        }
+    }
+    Some(line)
+}
+
+/// A response body as one printable line, truncated to
+/// [`MAX_LOGGED_ERROR_BODY`] characters. Invalid UTF-8 is replaced and control
+/// characters become spaces, so both stay visible without breaking the line.
+fn one_line_body(body: &[u8]) -> String {
+    let flattened: String = String::from_utf8_lossy(body)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let text = flattened.trim();
+    match text.char_indices().nth(MAX_LOGGED_ERROR_BODY) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
 #[async_trait]
 impl RestClient for GovernedRestClient {
     async fn request_binary(
@@ -156,9 +225,24 @@ impl RestClient for GovernedRestClient {
             .expect("rate governor semaphore is never closed");
         self.wait_out_suspension().await;
 
-        let result = self.inner.request_binary(url, method, options).await;
+        // The URL and method are only needed again if the request fails, but the
+        // call takes ownership of both.
+        let failure_trace = match method {
+            HttpMethod::GET => "GET",
+            HttpMethod::POST => "POST",
+            HttpMethod::PUT => "PUT",
+            HttpMethod::DELETE => "DELETE",
+        };
+
+        let result = self
+            .inner
+            .request_binary(url.clone(), method, options)
+            .await;
 
         if let Ok(ref resp) = result {
+            if let Some(line) = failure_log_line(failure_trace, &url, resp, log_error_body()) {
+                log::debug!("{line}");
+            }
             if let Some(server_secs) = throttle_delay(resp) {
                 let backoff = self.backoff_for(server_secs);
                 log::warn!(
@@ -352,5 +436,107 @@ mod tests {
             "wait returned too early: {:?}",
             start.elapsed()
         );
+    }
+
+    fn resp_with_body(status: u32, body: &[u8]) -> RestResponse {
+        RestResponse {
+            status,
+            headers: HashMap::new(),
+            body: Some(body.to_vec()),
+        }
+    }
+
+    #[test]
+    fn a_success_has_no_failure_line() {
+        for status in [200, 201, 204, 302] {
+            assert_eq!(
+                failure_log_line(
+                    "POST",
+                    "/rest/tutanota/senddraftservice",
+                    &resp(status, &[]),
+                    true
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_response_names_the_service_status_and_body_size() {
+        let line = failure_log_line(
+            "POST",
+            "/rest/tutanota/senddraftservice",
+            &resp_with_body(500, b"InternalServerError"),
+            false,
+        )
+        .expect("a 500 is a failure");
+        assert_eq!(
+            line,
+            "Tuta POST /rest/tutanota/senddraftservice failed: HTTP 500, body 19 bytes"
+        );
+    }
+
+    #[test]
+    fn the_servers_error_id_is_reported_when_it_sends_one() {
+        // A live 500 from senddraftservice: no body, an `error-id` header, and
+        // nothing else that identifies the failure.
+        let response = RestResponse {
+            status: 500,
+            headers: HashMap::from([("error-id".to_string(), "P8Uj6fq----9".to_string())]),
+            body: None,
+        };
+        let line = failure_log_line("POST", "/rest/tutanota/senddraftservice", &response, true)
+            .expect("a 500 is a failure");
+        assert_eq!(
+            line,
+            "Tuta POST /rest/tutanota/senddraftservice failed: HTTP 500, error id P8Uj6fq----9"
+        );
+    }
+
+    #[test]
+    fn a_failure_without_an_error_id_says_nothing_about_one() {
+        let line = failure_log_line("GET", "/rest/x", &resp(404, &[]), false).unwrap();
+        assert_eq!(line, "Tuta GET /rest/x failed: HTTP 404");
+    }
+
+    #[test]
+    fn the_body_is_kept_out_unless_the_switch_is_set() {
+        let response = resp_with_body(500, b"internal detail a caller should not see by default");
+        let quiet = failure_log_line("POST", "/rest/x", &response, false).unwrap();
+        assert!(!quiet.contains("internal detail"), "{quiet}");
+        let loud = failure_log_line("POST", "/rest/x", &response, true).unwrap();
+        assert!(loud.ends_with("internal detail a caller should not see by default"));
+    }
+
+    #[test]
+    fn the_body_stays_on_one_line_and_is_truncated() {
+        let long = format!("{}\n{}", "é".repeat(MAX_LOGGED_ERROR_BODY), "tail");
+        let line = failure_log_line(
+            "PUT",
+            "/rest/x",
+            &resp_with_body(500, long.as_bytes()),
+            true,
+        )
+        .unwrap();
+        // One record per line: no newline survives, and the tail is marked gone.
+        assert!(!line.contains('\n'));
+        let body = line.split_once(", body ").unwrap().1;
+        let body = body.split_once(", ").unwrap().1;
+        assert!(body.ends_with('…'));
+        assert_eq!(body.chars().count(), MAX_LOGGED_ERROR_BODY + 1);
+        assert!(!line.ends_with("tail"));
+    }
+
+    #[test]
+    fn a_body_that_is_not_utf8_still_logs() {
+        let line = failure_log_line(
+            "GET",
+            "/rest/x",
+            &resp_with_body(502, &[0xff, 0xfe, b'o']),
+            true,
+        )
+        .unwrap();
+        assert!(line.contains("HTTP 502"));
+        assert!(line.ends_with('o'), "{line}");
     }
 }
