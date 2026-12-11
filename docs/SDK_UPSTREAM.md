@@ -43,6 +43,7 @@ Tuta, possibly revisited later).
 | 10 AEAD session reads | | internal | Follows the protocol Tuta shipped in release 373. |
 | 11 AEAD group reads | | internal | Same. Rewritten for 373, where the group key gives an instance key first. |
 | 13 Android logger | Honor the logging feature on Android | internal | Prevents the SDK from installing a second global logger when embedded in the CLI. Android builds are checked in CI; execution on a device still needs validation. |
+| 14 encrypt default values | Encrypt default values like any other value | planned | Bug fix, TS `CryptoMapper.encryptValue` parity. A draft whose `confidential` went out as `""` could not be sent non-confidentially (#145). |
 
 ## History
 
