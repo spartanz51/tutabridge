@@ -97,6 +97,7 @@ numbers.
 | 11 AEAD group reads | Decrypts AEAD v2 values with the instance key that a versioned group key and the KDF nonce give | Key resolution belongs with the key loader. |
 | 12 bucket instance keys | Retains keys for attachment children from their parent Mail | Decapsulation and key context remain in the SDK. |
 | 13 Android logger | Honors the `logging` feature before installing the Android logger | The CLI already owns its logger; installing a second global logger panics on first SDK initialization. |
+| 14 encrypt default values | Encrypts a value equal to its type's default instead of sending `""`, as TS does | Fix in the SDK's own encryption. A draft sent with `confidential` as `""` fails at SendDraftService (500). |
 
 What the fork used to carry beyond this (event bus client, folder tree,
 MOVE, `MailSetEntry` id codec, inline event decryption) composes from the
