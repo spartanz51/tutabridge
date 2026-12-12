@@ -393,11 +393,7 @@ async fn apply_mail_set_entry_create(
         // BODY[] without a placeholder, and the prefetch loop skips it. The
         // in-memory copy goes into the bounded body cache.
         if let Some(eml) = rfc2822 {
-            if let Err(e) = local_store.write_eml(&mail_eid, &eml) {
-                warn!("Failed to cache eml for {}: {e}", mail_eid);
-            } else if let Err(e) = local_store.mark_has_details(&mail_eid) {
-                warn!("Failed to mark has_details for {}: {e}", mail_eid);
-            }
+            crate::sync::persist_body(local_store, &mail_eid, &eml, details.as_ref());
             store.bodies().insert(
                 &mail_eid,
                 crate::body_cache::BodyEntry {
@@ -1280,6 +1276,121 @@ mod startup_tests {
         assert_eq!(store.folder_with_uid_next("small").await.1, 5);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_body_is_searchable_as_soon_as_it_arrives() {
+        use tutasdk::entities::generated::tutanota::{Body, Recipients};
+        let dir = std::env::temp_dir().join(format!("tb_inline_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls = LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap();
+        let store = MailStore::new();
+        let inbox = folder();
+        store.set_folder_list(vec![inbox.clone()]).await;
+        let eid = "aaaaaaaaaaaa";
+        let mail = mail(eid, 1_000_000);
+        let entry = mail_set_entry_id::construct(mail.receivedDate, &id(eid));
+        let details = MailDetails {
+            _id: None,
+            sentDate: mail.receivedDate,
+            authStatus: 0,
+            replyTos: vec![],
+            recipients: Recipients {
+                _id: None,
+                toRecipients: vec![],
+                ccRecipients: vec![],
+                bccRecipients: vec![],
+            },
+            headers: None,
+            body: Body {
+                _id: None,
+                text: None,
+                compressedText: Some("<p class=\"hiddenword\">zanzibar</p>".into()),
+                _errors: Default::default(),
+            },
+        };
+        let ev = EntityUpdateEvent {
+            application: TUTANOTA_APP.into(),
+            type_id: MAIL_SET_ENTRY_TYPE_ID,
+            instance_list_id: inbox.entries_list_id.clone(),
+            instance_id: entry.0,
+            operation: Operation::Create,
+            instance: None,
+            blob_instance: None,
+        };
+        let pending = PendingMail {
+            mail,
+            details: Some(details),
+        };
+        apply_mail_set_entry_create(
+            &store,
+            &ls,
+            &OfflineBackend::default(),
+            &HashMap::from([(inbox.entries_list_id.as_str(), &inbox)]),
+            &mut HashSet::new(),
+            &mut HashMap::from([(eid.to_string(), pending)]),
+            &ev,
+        )
+        .await;
+        assert!(ls.has_eml(eid));
+        assert_eq!(ls.search_body("zanzibar").unwrap(), vec![eid]);
+        assert!(ls.search_body("hiddenword").unwrap().is_empty());
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn backfill_repairs_missing_bodies_in_a_v1_index_offline() {
+        use crate::store::{FTS_BACKFILL_MARKER, FULL_METADATA_MARKER};
+        let dir = std::env::temp_dir().join(format!("tb_fts_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        let validity = ls.uid_validity().unwrap();
+        for (uid, eid) in [(1, "indexed"), (2, "missed")] {
+            ls.upsert_mail_metadata(&mail_to_metadata(&mail(eid, 1_000_000), FOLDER, uid))
+                .unwrap();
+            ls.write_eml(eid, "Content-Type: text/plain\r\n\r\nA trip to Zanzibar.")
+                .unwrap();
+            ls.mark_has_details(eid).unwrap();
+        }
+        ls.index_body("indexed", "alreadyindexed").unwrap();
+        ls.set_event_bus_batch_id("group", "batch0").unwrap();
+        ls.set_meta(FULL_METADATA_MARKER, "1").unwrap();
+        ls.set_meta("body_fts_indexed_v1", "1").unwrap();
+        ls.set_meta("message_ids_backfilled_v1", "1").unwrap();
+        let backend = Arc::new(OfflineBackend::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (startup_tx, mut startup_rx) = watch::channel(false);
+        let syncer = tokio::spawn(run_syncer(
+            MailStore::new(),
+            ls.clone(),
+            backend.clone(),
+            0,
+            startup_tx,
+            shutdown_rx,
+        ));
+        startup_rx.changed().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while ls.get_meta(FTS_BACKFILL_MARKER).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown_tx.send(true).unwrap();
+        syncer.await.unwrap();
+        assert_eq!(ls.search_body("zanzibar").unwrap(), vec!["missed"]);
+        assert_eq!(ls.search_body("alreadyindexed").unwrap(), vec!["indexed"]);
+        assert_eq!(ls.uid_validity().unwrap(), validity);
+        assert_eq!(
+            backend
+                .details_asked
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The same arrival applied twice (a batch replayed after a crash, or a

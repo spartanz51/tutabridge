@@ -19,8 +19,8 @@ const SCHEMA_VERSION: &str = "5";
 
 /// Set once every folder's mail list has been synced in full.
 pub(crate) const FULL_METADATA_MARKER: &str = "full_metadata_synced_v1";
-/// Set once the cached bodies have been indexed for full-text search.
-pub(crate) const FTS_BACKFILL_MARKER: &str = "body_fts_indexed_v1";
+/// v1 missed bodies saved by the event bus and on-demand IMAP fetches.
+pub(crate) const FTS_BACKFILL_MARKER: &str = "body_fts_indexed_v2";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -581,6 +581,14 @@ impl LocalStore {
             std::fs::remove_file(&path)?;
         }
         Ok(())
+    }
+
+    /// Scan the unindexed FTS column once so backfill can skip existing bodies.
+    pub(crate) fn indexed_body_ids(&self) -> Result<std::collections::HashSet<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT element_id FROM mail_fts")?;
+        let ids = stmt.query_map([], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
     }
 
     /// Index (or re-index) a message's plain-text body for full-text search.

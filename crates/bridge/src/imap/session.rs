@@ -667,9 +667,11 @@ impl ImapSession {
                                 atts.iter().map(|(f, d)| (f, d.as_slice())).collect();
                             let rfc = mail_to_rfc2822(&mail, details.as_ref(), &refs);
                             if let (Some(eid), Some(folder)) = (&elem_id, &self.selected_folder) {
-                                self.persist_body(eid, &rfc);
-                                if let (Some(ls), Some(d)) = (&self.local_store, &details) {
-                                    crate::sync::index_message_id(ls, eid, d);
+                                if let Some(ls) = &self.local_store {
+                                    crate::sync::persist_body(ls, eid, &rfc, details.as_ref());
+                                    if let Some(d) = &details {
+                                        crate::sync::index_message_id(ls, eid, d);
+                                    }
                                 }
                                 self.store
                                     .update_complete_mail(&folder.id, eid, details, rfc)
@@ -1160,22 +1162,6 @@ impl ImapSession {
             "{} NO [CANNOT] COPY is not supported; use MOVE\r\n",
             tag
         )]
-    }
-
-    /// Persist an on-demand-fetched body to the encrypted disk cache. The
-    /// in-memory body cache is bounded, so this is what makes the fetch
-    /// survive eviction and restarts (and lets the prefetch loop skip it).
-    fn persist_body(&self, element_id: &str, rfc2822: &str) {
-        let Some(ls) = &self.local_store else {
-            return;
-        };
-        if let Err(e) = ls.write_eml(element_id, rfc2822) {
-            log::warn!("Failed to cache eml {}: {}", element_id, e);
-            return;
-        }
-        if let Err(e) = ls.mark_has_details(element_id) {
-            log::warn!("Failed to mark has_details {}: {}", element_id, e);
-        }
     }
 
     /// Reload the session's view of `folder_id`. Returns the folder's
@@ -3056,7 +3042,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn on_demand_body_fetch_indexes_the_message_id() {
+    async fn on_demand_body_fetch_indexes_the_message_id_and_body() {
         use crypto_primitives::{aes::Aes256Key, key::GenericAesKey};
         let path =
             std::env::temp_dir().join(format!("tutabridge-fetch-index-{}", rand::random::<u64>()));
@@ -3065,7 +3051,7 @@ pub(crate) mod tests {
             Arc::new(LocalStore::open(&path.join("cache.db"), &path.join("mails"), key).unwrap());
         let mail = make_mail("ef", "subj", false);
         let backend = Arc::new(MockBackend::with_mails(vec![mail.clone()]));
-        let mut details = make_details("body");
+        let mut details = make_details("<p>zanzibar</p>");
         details.headers = Some(tutasdk::entities::generated::tutanota::Header {
             _id: None,
             headers: None,
@@ -3095,6 +3081,10 @@ pub(crate) mod tests {
         let resp = session.handle_command("c UID FETCH 1 (BODY.PEEK[])").await;
         assert!(resp.last().unwrap().contains("OK"), "{resp:?}");
         assert!(local.knows_message_id("fetched@example.org"));
+        for command in ["d UID SEARCH BODY zanzibar", "e UID SEARCH TEXT zanzibar"] {
+            let result = session.handle_command(command).await;
+            assert_eq!(result[0], "* SEARCH 1\r\n", "{command}");
+        }
         let _ = std::fs::remove_dir_all(&path);
     }
 
@@ -3250,6 +3240,7 @@ pub(crate) mod tests {
                         "failed attachment must not persist a final eml"
                     );
                     assert!(store.get_body("attachment-mail").await.is_none());
+                    assert_eq!(local.fts_count().unwrap(), 0);
                     assert!(!store.get_folder("inbox").await[0].body_loaded);
                     assert!(!local.load_folder_metadata("inbox").unwrap()[0].has_details);
                     drop(store);
@@ -3295,6 +3286,11 @@ pub(crate) mod tests {
                     );
                     assert!(store.get_folder("inbox").await[0].body_loaded);
                     assert!(local.load_folder_metadata("inbox").unwrap()[0].has_details);
+                    assert_eq!(
+                        local.search_body("body").unwrap().len(),
+                        usize::from(with_body)
+                    );
+                    assert!(local.search_body("payload").unwrap().is_empty());
                     drop(session);
                     drop(store);
                     drop(local);
