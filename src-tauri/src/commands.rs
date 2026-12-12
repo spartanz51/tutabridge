@@ -55,6 +55,28 @@ pub async fn has_saved_session(
 /// `BridgeState` so submitting the code never contends with the start lock.
 pub struct TotpState(pub std::sync::Mutex<Option<std::sync::mpsc::Sender<u32>>>);
 
+async fn prepare_start(
+    mut cfg: Config,
+    email: Option<String>,
+) -> Result<(Config, bridge_password::ResolvedPassword), String> {
+    let email = email.as_deref().unwrap_or_default().trim();
+    if cfg.email.is_empty() {
+        if email.is_empty() {
+            return Err("Enter your Tuta email to get started".into());
+        }
+        cfg.email = email.to_owned();
+        bridge_password::prepare_first_login(cfg).await
+    } else {
+        if !email.is_empty() && email != cfg.email {
+            return Err("Account changed. Check Settings and try again.".into());
+        }
+        bridge_password::ensure_async(cfg)
+            .await
+            .map(|(cfg, pw, _)| (cfg, pw))
+    }
+    .map_err(|e| format!("Bridge password setup failed: {e}"))
+}
+
 #[tauri::command]
 pub async fn start_bridge(
     email: Option<String>,
@@ -62,28 +84,10 @@ pub async fn start_bridge(
     app: AppHandle,
     totp_state: State<'_, TotpState>,
     state: State<'_, BridgeState>,
-) -> Result<(), String> {
-    let cfg = match config::load_config() {
-        Ok(Some(cfg)) if !cfg.email.is_empty() => cfg,
-        // First run: no account yet. Bootstrap a default config from the email
-        // the user just entered on the dashboard, instead of erroring out.
-        _ => {
-            let email = email.unwrap_or_default().trim().to_string();
-            if email.is_empty() {
-                return Err("Enter your Tuta email to get started".into());
-            }
-            let cfg = Config {
-                email,
-                ..Default::default()
-            };
-            config::save_config(&cfg).map_err(|e| format!("Failed to save config: {e}"))?;
-            cfg
-        }
-    };
-
-    let (cfg, bridge_pw, _) = bridge_password::ensure_async(cfg)
-        .await
-        .map_err(|e| format!("Bridge password setup failed: {e}"))?;
+) -> Result<String, String> {
+    let original = get_config().await?;
+    let (cfg, bridge_pw) = prepare_start(original.clone(), email).await?;
+    let mut handle = state.lock().await;
 
     // Interactive 2FA, like the CLI: a single login. The callback fires only if
     // the account actually needs a code; it tells the UI to show the field
@@ -105,14 +109,21 @@ pub async fn start_bridge(
             })
     }));
 
-    let result = {
-        let mut handle = state.lock().await;
-        handle
-            .start(cfg, password, Some(bridge_pw), Some(totp_cb))
-            .await
-    };
+    let result = handle
+        .start(cfg.clone(), password, Some(bridge_pw), Some(totp_cb))
+        .await;
     *totp_state.0.lock().unwrap() = None;
-    result
+    result?;
+
+    if original.email.is_empty() {
+        if let Err(e) = config::save_first_account(&original, &cfg) {
+            handle.stop().await;
+            return Err(handle
+                .fail_start(format!("Failed to save config: {e}"))
+                .await);
+        }
+    }
+    Ok(cfg.email)
 }
 
 /// Deliver the 2FA code to a login currently waiting on it (see `start_bridge`).
@@ -253,4 +264,82 @@ pub async fn export_mails(
 pub fn log_frontend_error(message: String) {
     let message: String = message.chars().take(4000).collect();
     log::error!("Window error: {message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Give the real config loader a disposable home without changing the
+    // environment of any other tests running in this process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_login_retry_uses_the_corrected_email_and_its_authinfo_entry() {
+        const HOME: &str = "TUTABRIDGE_FIRST_LOGIN_TEST_HOME";
+        let Some(home) = std::env::var_os(HOME) else {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(HOME, dir.path())
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        };
+        assert!(config::config_path().starts_with(&home));
+        let path = std::path::PathBuf::from(home).join("authinfo");
+        std::fs::write(
+            &path,
+            "machine 127.0.0.1 port 2143 login correct@example.org password external\n",
+        )
+        .unwrap();
+        let original = Config {
+            imap_port: 2143,
+            authinfo_path: Some(path.display().to_string()),
+            ..Config::default()
+        };
+        config::save_config(&original).unwrap();
+        let (first, pw) =
+            prepare_start(get_config().await.unwrap(), Some("typo@example.org".into()))
+                .await
+                .unwrap();
+        assert_eq!(first.email, "typo@example.org");
+        assert_eq!(first.bridge_password.as_ref(), Some(&pw.value));
+
+        let reloaded = get_config().await.unwrap();
+        assert_eq!(reloaded, original);
+        let (retry, pw) = prepare_start(reloaded, Some(" correct@example.org ".into()))
+            .await
+            .unwrap();
+        assert_eq!(retry.email, "correct@example.org");
+        assert_eq!(retry.imap_port, 2143);
+        assert_eq!(pw.value, "external");
+        assert_eq!(retry.bridge_password, None);
+    }
+
+    #[tokio::test]
+    async fn first_login_requires_an_email_and_cannot_replace_an_existing_account() {
+        assert!(prepare_start(Config::default(), Some("  ".into()))
+            .await
+            .is_err());
+        let saved = Config {
+            email: "saved@example.org".into(),
+            bridge_password: Some("existing".into()),
+            ..Config::default()
+        };
+        assert!(
+            prepare_start(saved.clone(), Some("other@example.org".into()))
+                .await
+                .is_err()
+        );
+        let (cfg, pw) = prepare_start(saved.clone(), None).await.unwrap();
+        assert_eq!(cfg, saved);
+        assert_eq!(pw.value, "existing");
+    }
 }
