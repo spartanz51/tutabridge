@@ -428,18 +428,14 @@ impl TutaSession {
         let mut mails = Vec::new();
         for (list_id_str, element_ids) in &by_list {
             let list_id = tutasdk::GeneratedId(list_id_str.clone());
-            match self
+            let batch = self
                 .crypto_client()
                 .load_multiple::<Mail>(&list_id, element_ids)
-                .await
-            {
-                Ok(batch) => mails.extend(batch),
-                Err(e) => log::warn!(
-                    "Failed to batch load mails from list {}: {}",
-                    list_id_str,
-                    e
-                ),
-            }
+                .await?;
+            // The SDK omits missing IDs even on success. A partial batch
+            // must never be treated as proof that a cached mail was deleted.
+            check_mail_batch(element_ids, &batch)?;
+            mails.extend(batch);
         }
 
         Ok(mails)
@@ -1091,6 +1087,23 @@ fn self_send_cache_key(subject: &str, sender: &str, recipient: &str) -> String {
     )
 }
 
+fn check_mail_batch(ids: &[tutasdk::GeneratedId], mails: &[Mail]) -> Result<(), ApiCallError> {
+    let returned: std::collections::HashSet<_> = mails
+        .iter()
+        .filter_map(|m| m._id.as_ref().map(|id| id.element_id.as_str()))
+        .collect();
+    if ids.iter().any(|id| !returned.contains(id.as_str())) {
+        return Err(ApiCallError::internal("Incomplete mail batch".into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_mail_batch_cannot_authorize_cache_cleanup() {
+    assert!(check_mail_batch(&[tutasdk::GeneratedId("missing".into())], &[]).is_err());
+    assert!(check_mail_batch(&[], &[]).is_ok());
+}
+
 #[async_trait::async_trait]
 impl MailBackend for TutaSession {
     async fn load_mail_ids_for_folder(
@@ -1177,7 +1190,7 @@ impl MailBackend for TutaSession {
                 .as_ref()
                 .map(|id| (id.list_id.to_string(), id.element_id.to_string()))
             else {
-                continue;
+                return Err("Missing folder ID in mailbox listing".into());
             };
 
             // Build the IMAP path by mapping each ancestor segment.
@@ -1193,7 +1206,7 @@ impl MailBackend for TutaSession {
             }
             let imap_path = segments.join(&IMAP_DELIMITER.to_string());
             if imap_path.is_empty() {
-                continue;
+                return Err("Missing folder path in mailbox listing".into());
             }
 
             result.push(FolderInfo {

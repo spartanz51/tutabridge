@@ -125,7 +125,8 @@ impl MailExtensions {
         Self { sdk, decoder }
     }
 
-    /// Loads the mailbox's folders (at most 100) and builds their tree.
+    /// Load every page before building the folder tree. Cache cleanup
+    /// relies on the list including folders beyond the first page.
     pub async fn load_folders_for_mailbox(
         &self,
         mailbox: &MailBox,
@@ -134,12 +135,7 @@ impl MailExtensions {
             .sdk
             .mail_facade()
             .get_crypto_entity_client()
-            .load_range(
-                &mailbox.mailSets.mailSets,
-                &GeneratedId::min_id(),
-                100,
-                ListLoadDirection::ASC,
-            )
+            .load_all(&mailbox.mailSets.mailSets, ListLoadDirection::ASC)
             .await?;
         Ok(FolderSystem::new(folders))
     }

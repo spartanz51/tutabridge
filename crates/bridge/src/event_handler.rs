@@ -964,6 +964,7 @@ mod startup_tests {
     #[derive(Default)]
     struct OfflineBackend {
         listed: Option<Vec<Mail>>,
+        archive: Option<Vec<Mail>>,
         /// How many times a body was asked for.
         details_asked: std::sync::atomic::AtomicUsize,
     }
@@ -971,9 +972,12 @@ mod startup_tests {
     impl MailBackend for OfflineBackend {
         async fn load_mail_ids_for_folder(
             &self,
-            _f: &FolderInfo,
+            f: &FolderInfo,
             _l: usize,
         ) -> Result<Vec<Mail>, String> {
+            if f.id == "archive" {
+                return self.archive.clone().ok_or_else(|| "offline".into());
+            }
             self.listed.clone().ok_or_else(|| "offline".into())
         }
         async fn load_mail(&self, _l: &str, _e: &str) -> Result<Option<Mail>, String> {
@@ -1010,7 +1014,16 @@ mod startup_tests {
             ))
         }
         async fn list_folders(&self) -> Result<Vec<FolderInfo>, String> {
-            Ok(vec![folder()])
+            let mut folders = vec![folder()];
+            if self.archive.is_some() {
+                folders.push(FolderInfo {
+                    id: "archive".into(),
+                    imap_path: "Archive".into(),
+                    entries_list_id: "archive_entries".into(),
+                    ..folder()
+                });
+            }
+            Ok(folders)
         }
         async fn set_unread_status(
             &self,
@@ -1424,6 +1437,84 @@ mod startup_tests {
         assert_eq!(ls.folder_next_uid("target").unwrap(), 2);
     }
 
+    async fn sync_until_ready(ls: &Arc<LocalStore>, backend: OfflineBackend) {
+        let (stop, shutdown) = watch::channel(false);
+        let (tx, mut rx) = watch::channel(false);
+        let syncer = tokio::spawn(run_syncer(
+            MailStore::new(),
+            ls.clone(),
+            Arc::new(backend),
+            0,
+            tx,
+            shutdown,
+        ));
+        rx.changed().await.unwrap();
+        stop.send(true).unwrap();
+        syncer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_orphans_survive_a_partial_listing_and_are_removed_after_retry() {
+        use crate::store::FULL_METADATA_MARKER;
+        let dir = std::env::temp_dir().join(format!("tb_orphans_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        ls.set_meta(FULL_METADATA_MARKER, "1").unwrap();
+        ls.set_event_bus_batch_id("group", "batch0").unwrap();
+        let kept = mail("kept", 1_000_000);
+        ls.write_eml("kept", "body").unwrap();
+        ls.write_eml("gone", "body").unwrap();
+        ls.remember_message_id("gone@example.org", "gone").unwrap();
+        ls.index_body("gone", "orphanword").unwrap();
+        let mut incomplete = kept.clone();
+        incomplete._id = None;
+        let backend = |archive| OfflineBackend {
+            listed: Some(vec![]),
+            archive: Some(vec![archive]),
+            ..Default::default()
+        };
+        sync_until_ready(&ls, backend(incomplete)).await;
+        assert!(ls.get_meta(FULL_METADATA_MARKER).is_none());
+        assert!(ls.has_eml("gone"));
+        assert!(ls.knows_message_id("gone@example.org"));
+        sync_until_ready(&ls, backend(kept)).await;
+        assert!(ls.get_meta(FULL_METADATA_MARKER).is_some());
+        assert!(ls.has_eml("kept"));
+        assert!(!ls.has_eml("gone"));
+        assert!(!ls.knows_message_id("gone@example.org"));
+        assert!(ls.search_body("orphanword").unwrap().is_empty());
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_sync_keeps_a_mail_moved_to_a_later_folder() {
+        let dir = std::env::temp_dir().join(format!("tb_move_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        let moved = mail("moved", 1_000_000);
+        ls.upsert_mail_metadata(&mail_to_metadata(&moved, FOLDER, 1))
+            .unwrap();
+        ls.write_eml("moved", "body").unwrap();
+        ls.remember_message_id("kept@example.org", "moved").unwrap();
+        let backend = OfflineBackend {
+            listed: Some(vec![]),
+            archive: Some(vec![moved]),
+            ..Default::default()
+        };
+        sync_until_ready(&ls, backend).await;
+        assert_eq!(
+            ls.load_folder_metadata("archive").unwrap()[0].element_id,
+            "moved"
+        );
+        assert!(ls.has_eml("moved"));
+        assert!(ls.knows_message_id("kept@example.org"));
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A cache as schema 4 could leave it: two mails on one UID, a UID above
     /// the folder's counter, and everything saying the cache is complete.
     /// The first start on the new schema rebuilds the mail list with fresh
@@ -1452,6 +1543,12 @@ mod startup_tests {
             ls.write_eml(eid, &body).unwrap();
         }
         // Only `first` was flagged as having its body, and only it was indexed.
+        ls.remember_message_id("kept@example.org", "first").unwrap();
+        ls.remember_message_id("gone@example.org", "gone").unwrap();
+        ls.write_eml("gone", "deleted offline").unwrap();
+        ls.write_eml("file_only", "no message id").unwrap();
+        ls.remember_message_id("id-only@example.org", "id_only")
+            .unwrap();
         ls.mark_has_details("first").unwrap();
         ls.index_body("first", "word0 zanzibar").unwrap();
         // A body file cut short by a power loss: it no longer decrypts.
@@ -1515,6 +1612,11 @@ mod startup_tests {
         assert_eq!(uids, expected);
         assert_eq!(uid_next, 5);
         assert_eq!(ls.folder_next_uid(FOLDER).unwrap(), 5);
+        assert!(!ls.has_eml("gone"));
+        assert!(!ls.has_eml("file_only"));
+        assert!(!ls.knows_message_id("gone@example.org"));
+        assert!(!ls.knows_message_id("id-only@example.org"));
+        assert!(ls.knows_message_id("kept@example.org"));
 
         // Every readable body is found again, flagged or not before.
         let mut found = ls.search_body("zanzibar").unwrap();
@@ -1602,6 +1704,8 @@ mod startup_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ls = open(&dir);
         let kept = mail("kept", 1_000_000);
+        ls.write_eml("gone", "deleted offline").unwrap();
+        ls.remember_message_id("gone@example.org", "gone").unwrap();
         ls.upsert_mail_metadata(&mail_to_metadata(&kept, FOLDER, 1))
             .unwrap();
         ls.write_eml(
@@ -1618,6 +1722,8 @@ mod startup_tests {
 
         let ls = open(&dir);
         assert_eq!(start(&ls, None).await, 0);
+        assert!(ls.has_eml("gone"));
+        assert!(ls.knows_message_id("gone@example.org"));
         assert_eq!(ls.get_meta(FULL_METADATA_MARKER), None);
         assert_eq!(ls.get_meta(FTS_BACKFILL_MARKER), None);
 
@@ -1625,6 +1731,8 @@ mod startup_tests {
         // from here on only the missing markers say the cache is incomplete.
         ls.set_event_bus_batch_id("group", "batch1").unwrap();
         assert_eq!(start(&ls, Some(vec![kept])).await, 1);
+        assert!(!ls.has_eml("gone"));
+        assert!(!ls.knows_message_id("gone@example.org"));
         assert_eq!(ls.search_body("zanzibar").unwrap(), vec!["kept"]);
         assert!(ls.get_meta(FTS_BACKFILL_MARKER).is_some());
         let _ = std::fs::remove_dir_all(&dir);
