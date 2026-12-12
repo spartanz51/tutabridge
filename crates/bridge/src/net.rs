@@ -66,7 +66,9 @@ pub(crate) async fn bind_local(service: &str, port: u16) -> Result<TcpListener, 
 /// TLS shutdown: a TCP EOF with no close_notify, which rustls reports as
 /// `UnexpectedEof`, or a TCP reset, which the kernel sends when the peer
 /// closes with data still unread (`ConnectionReset`). One-shot mail clients
-/// exit both ways all the time.
+/// exit both ways all the time. A write to a peer that already reset the
+/// connection fails with `BrokenPipe` instead, as when a client sends LOGOUT
+/// and closes without reading the reply.
 ///
 /// rustls's own guidance (its manual, "Unexpected EOF") is that a protocol
 /// whose messages carry their own length framing can treat this like an
@@ -78,7 +80,9 @@ pub(crate) async fn bind_local(service: &str, port: u16) -> Result<TcpListener, 
 pub(crate) fn is_benign_disconnect(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
-        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
     )
 }
 
@@ -306,6 +310,11 @@ mod tests {
         assert!(is_benign_disconnect(&Error::new(
             ErrorKind::ConnectionReset,
             "Connection reset by peer (os error 54)"
+        )));
+        // The kernel: a write after the peer reset the connection.
+        assert!(is_benign_disconnect(&Error::new(
+            ErrorKind::BrokenPipe,
+            "Broken pipe (os error 32)"
         )));
     }
 
