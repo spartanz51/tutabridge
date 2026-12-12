@@ -47,6 +47,9 @@ pub struct ImapSession {
     /// Selected with EXAMINE: CLOSE then removes nothing (RFC 3501 6.4.2).
     examined: bool,
     mails: Vec<CachedMail>,
+    /// UIDs already reported as expunged by MOVE or EXPUNGE while the
+    /// shared store waits for Tuta's removal event. Scoped to this SELECT.
+    locally_expunged: std::collections::HashSet<u32>,
     idle_tag: Option<String>,
     auth_tag: Option<String>,
     password_hash: Option<String>,
@@ -80,6 +83,7 @@ impl ImapSession {
             selected_folder: None,
             examined: false,
             mails: Vec::new(),
+            locally_expunged: Default::default(),
             idle_tag: None,
             auth_tag: None,
             password_hash,
@@ -212,46 +216,23 @@ impl ImapSession {
             None => return vec![],
         };
 
-        // Compare the new authoritative list against our session view by
-        // element id. Count-only diffing is not enough — a MOVE between two
-        // folders that share the same `sync_limit` window keeps the count
-        // constant while swapping one mail for another. We must detect set
-        // changes and signal them to the client (EXPUNGE for departed
-        // mails, EXISTS for the new count so the client refetches).
-        let new_list = self.store.get_folder(&folder.id).await;
-        let new_eids: std::collections::HashSet<String> = new_list
-            .iter()
-            .filter_map(|m| m.mail._id.as_ref().map(|id| id.element_id.to_string()))
-            .collect();
-
-        // EXPUNGE seqnos must reference the message numbers as they were
-        // **before** this update, so compute them against `self.mails`.
-        let mut expunges: Vec<u32> = Vec::new();
-        for (idx, m) in self.mails.iter().enumerate() {
-            if let Some(eid) = m.mail._id.as_ref().map(|id| id.element_id.to_string()) {
-                if !new_eids.contains(&eid) {
-                    expunges.push((idx as u32) + 1);
-                }
-            }
+        // A message that leaves and returns keeps its Tuta ID but gets a new
+        // UID. Diff and install the same snapshot so sequence numbers agree.
+        let mut new_list = self.store.get_folder(&folder.id).await;
+        let present: std::collections::HashSet<u32> = new_list.iter().map(|m| m.uid).collect();
+        if !self.locally_expunged.is_empty() {
+            // Forget a local removal once the store has caught up.
+            self.locally_expunged.retain(|uid| present.contains(uid));
+            new_list.retain(|m| !self.locally_expunged.contains(&m.uid));
         }
 
-        let old_eids: std::collections::HashSet<String> = self
-            .mails
-            .iter()
-            .filter_map(|m| m.mail._id.as_ref().map(|id| id.element_id.to_string()))
-            .collect();
-        let added = new_list
-            .iter()
-            .filter(|m| {
-                m.mail
-                    ._id
-                    .as_ref()
-                    .map(|id| !old_eids.contains(&id.element_id.to_string()))
-                    .unwrap_or(false)
-            })
-            .count();
-
-        if expunges.is_empty() && added == 0 && new_list.len() == self.mails.len() {
+        let mut expunges = Vec::new();
+        for (idx, m) in self.mails.iter().enumerate() {
+            if !present.contains(&m.uid) {
+                expunges.push(idx + 1);
+            }
+        }
+        if expunges.is_empty() && new_list.len() == self.mails.len() {
             return vec![];
         }
 
@@ -264,14 +245,13 @@ impl ImapSession {
             .filter(|m| m.deleted)
             .map(|m| m.uid)
             .collect();
-        let _ = self.refresh_mails(&folder.id).await;
+        self.replace_mails(new_list);
         for m in &mut self.mails {
             m.deleted = deleted.contains(&m.uid);
         }
 
         let mut responses = Vec::with_capacity(expunges.len() + 1);
-        expunges.sort_unstable_by(|a, b| b.cmp(a));
-        for s in expunges {
+        for s in expunges.into_iter().rev() {
             responses.push(format!("* {} EXPUNGE\r\n", s));
         }
         responses.push(format!("* {} EXISTS\r\n", self.mails.len()));
@@ -403,9 +383,9 @@ impl ImapSession {
 
     /// Make the announced UID usable by the next FETCH or STORE without
     /// requiring the client to select Sent again.
-    pub(super) async fn report_sent_copy(&mut self, uid: u32) -> String {
+    pub(super) async fn report_sent_copy(&mut self, uid: u32) -> (String, SentCopy) {
         if self.seq_to_index(uid, true).is_some() {
-            return String::new();
+            return (String::new(), SentCopy::Found(uid));
         }
         // A recent STORE may not have reached the event bus yet. Keep the
         // session's \Seen flags as well as the \Deleted flags check_new_mail keeps.
@@ -417,7 +397,13 @@ impl ImapSession {
                 m.mail.unread = was_unread;
             }
         }
-        updates
+        // The copy may have left Sent between the lookup and this snapshot.
+        let copy = if self.seq_to_index(uid, true).is_some() {
+            SentCopy::Found(uid)
+        } else {
+            SentCopy::Pending
+        };
+        (updates, copy)
     }
 
     fn cmd_capability(&self, tag: &str) -> Vec<String> {
@@ -540,6 +526,7 @@ impl ImapSession {
         let folder_id = folder.id.clone();
         self.report_folder(Some(folder.imap_path.clone()));
         self.selected_folder = Some(folder);
+        self.locally_expunged.clear();
         self.examined = examine;
         self.state = State::Selected;
 
@@ -977,6 +964,7 @@ impl ImapSession {
         self.report_folder(None);
         self.state = State::Authenticated;
         self.selected_folder = None;
+        self.locally_expunged.clear();
         self.examined = false;
         self.mails.clear();
     }
@@ -1077,7 +1065,7 @@ impl ImapSession {
         while i < self.mails.len() {
             if goes(&self.mails[i]) {
                 responses.push(format!("* {} EXPUNGE\r\n", seq));
-                self.mails.remove(i);
+                self.locally_expunged.insert(self.mails.remove(i).uid);
             } else {
                 seq += 1;
                 i += 1;
@@ -1146,7 +1134,7 @@ impl ImapSession {
                 .unwrap_or(false);
             if is_moved {
                 responses.push(format!("* {} EXPUNGE\r\n", seq));
-                self.mails.remove(i);
+                self.locally_expunged.insert(self.mails.remove(i).uid);
             } else {
                 seq += 1;
                 i += 1;
@@ -1193,8 +1181,17 @@ impl ImapSession {
     /// Reload the session's view of `folder_id`. Returns the folder's
     /// `UIDNEXT` as of that same read.
     async fn refresh_mails(&mut self, folder_id: &str) -> Result<u32, String> {
-        let (mut stored, uid_next) = self.store.folder_with_uid_next(folder_id).await;
+        let (stored, uid_next) = self.store.folder_with_uid_next(folder_id).await;
+        self.replace_mails(stored);
+        debug!(
+            "Refreshed {} mails for {} from store",
+            self.mails.len(),
+            folder_id
+        );
+        Ok(uid_next)
+    }
 
+    fn replace_mails(&mut self, mut stored: Vec<crate::sync::StoredMail>) {
         self.mails.clear();
         // UIDs are stable and assigned by the store; sort ascending so message
         // sequence order matches UID order, as IMAP clients expect.
@@ -1208,13 +1205,6 @@ impl ImapSession {
                 deleted: false,
             });
         }
-
-        debug!(
-            "Refreshed {} mails for {} from store",
-            self.mails.len(),
-            folder_id
-        );
-        Ok(uid_next)
     }
 
     fn resolve_sequence_set(&self, seq_set: &str, uid_mode: bool) -> Vec<usize> {
@@ -3472,6 +3462,92 @@ pub(crate) mod tests {
             let calls = backend.unread_calls.lock().unwrap();
             assert_eq!(calls.len(), 2);
             assert_eq!(calls[1].0[0].element_id.to_string(), "sent-1");
+        }
+    }
+
+    #[tokio::test]
+    async fn sent_append_announces_a_returning_message_under_its_new_uid() {
+        let store = MailStore::new();
+        store.set_folder_list(vec![sent_folder()]).await;
+        store
+            .set_folder(
+                "sent",
+                vec![stored_mail("a", 3, true), stored_mail("b", 4, true)],
+            )
+            .await;
+        let mut session = signed_in(&store).await;
+        session.handle_command("t1 SELECT Sent").await;
+
+        // A round trip through another folder keeps the Tuta ID but changes the UID.
+        store.remove_mail_from_folder("sent", "a").await;
+        store
+            .upsert_mail_in_folder("sent", stored_mail("a", 5, true))
+            .await;
+        assert_eq!(
+            session.report_sent_copy(5).await,
+            ("* 1 EXPUNGE\r\n* 2 EXISTS\r\n".into(), SentCopy::Found(5))
+        );
+        let fetch = session.handle_command("t2 FETCH 1:2 (UID)").await;
+        assert!(
+            fetch[0].contains("UID 4") && fetch[1].contains("UID 5"),
+            "{fetch:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sent_append_does_not_restore_a_local_expunge_or_move_awaiting_the_event_bus() {
+        for (action, removed_uid, kept_uid) in [
+            ("UID EXPUNGE 3", 3, 4),
+            ("UID MOVE 3 INBOX", 3, 4),
+            ("UID MOVE 4 INBOX", 4, 3),
+        ] {
+            let store = MailStore::new();
+            store
+                .set_folder_list(vec![sent_folder(), inbox_folder()])
+                .await;
+            store
+                .set_folder(
+                    "sent",
+                    vec![stored_mail("a", 3, true), stored_mail("b", 4, true)],
+                )
+                .await;
+            let mut session = signed_in(&store).await;
+            session.handle_command("t1 SELECT Sent").await;
+            session
+                .handle_command("t2 UID STORE 3 +FLAGS (\\Deleted)")
+                .await;
+            let removed = session.handle_command(&format!("t3 {action}")).await;
+            assert!(removed[0].contains("EXPUNGE"), "{removed:?}");
+            // Tuta accepted the removal, but the shared store still has the old UID.
+            store
+                .upsert_mail_in_folder("sent", stored_mail("new", 9, true))
+                .await;
+            assert_eq!(
+                session.report_sent_copy(9).await,
+                ("* 2 EXISTS\r\n".into(), SentCopy::Found(9)),
+                "{action}"
+            );
+            let fetch = session.handle_command("t4 FETCH 1:2 (UID)").await;
+            assert!(
+                fetch[0].contains(&format!("UID {kept_uid}")) && fetch[1].contains("UID 9"),
+                "{fetch:?}"
+            );
+            assert!(session.check_new_mail().await.is_empty());
+            assert_eq!(
+                session.report_sent_copy(removed_uid).await,
+                (String::new(), SentCopy::Pending)
+            );
+
+            let eid = if removed_uid == 3 { "a" } else { "b" };
+            store.remove_mail_from_folder("sent", eid).await;
+            assert!(session.check_new_mail().await.is_empty());
+            assert!(session.locally_expunged.is_empty());
+            store
+                .upsert_mail_in_folder("sent", stored_mail(eid, 12, true))
+                .await;
+            assert_eq!(session.check_new_mail().await, ["* 3 EXISTS\r\n"]);
+            let returned = session.handle_command("t5 UID FETCH 12 (FLAGS)").await;
+            assert!(returned[0].contains("UID 12 FLAGS ()"), "{returned:?}");
         }
     }
 
