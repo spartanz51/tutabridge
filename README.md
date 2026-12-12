@@ -254,10 +254,14 @@ Config and cache live under your platform's app-data directory. On macOS that is
 `~/Library/Application Support/tutabridge/`:
 
 ```
-config.toml          account + ports + bridge_password + sync_limit
-store.db             SQLCipher metadata + full-text body index
-mails/<id>.eml.enc   per-mail encrypted bodies
+config.toml                       account + ports + bridge_password + sync_limit
+cache-<id>/store.db               SQLCipher metadata + full-text body index
+cache-<id>/mails/<mail>.eml.enc   per-mail encrypted bodies
 ```
+
+Each storage key has its own cache. Switching accounts keeps the previous
+cache on disk. Older installations keep using the original `store.db` and
+`mails/` in place when the signed-in account can decrypt them.
 
 `sync_limit` controls how many recent message bodies are kept offline. The full
 mailbox is always listed and metadata-searchable regardless. Set it to `0` (or

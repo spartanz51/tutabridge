@@ -284,10 +284,6 @@ async fn serve_bridge(
     info!("Storage encryption key derived");
 
     let local_store = LocalStore::open_default(storage_key).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if !local_store.verify_key() {
-        info!("Storage key changed — resetting local cache");
-        let _ = local_store.reset();
-    }
     let local_store = Arc::new(local_store);
     info!("Local store opened");
 
@@ -554,8 +550,7 @@ async fn login_session(cfg: &config::Config, mode: LoginMode) -> anyhow::Result<
 
 /// `tutabridge backup <dir>` — export every mail of every folder to a tree of
 /// `.eml` files under `output`. This is a one-shot operation: it logs in,
-/// opens the local cache read-only (no reset on key mismatch — a backup must
-/// never destroy the cache), runs the export with a live progress line, and
+/// opens the account's cache, runs the export with a live progress line, and
 /// exits.
 async fn run_backup(output: &str) -> anyhow::Result<()> {
     let cfg = config::load_config()
@@ -572,9 +567,6 @@ async fn run_backup(output: &str) -> anyhow::Result<()> {
         .derive_storage_key()
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // Open the cache without the reset-on-mismatch the bridge uses: a wrong
-    // key just makes `read_eml` miss and fall through to a server fetch,
-    // which is safe; wiping the cache during a backup would be destructive.
     let local_store = LocalStore::open_default(storage_key).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let output_path = std::path::Path::new(output);
