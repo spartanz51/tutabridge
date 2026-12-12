@@ -801,6 +801,32 @@ class RealSignatures(unittest.TestCase):
 
 
 class Packaging(unittest.TestCase):
+    def test_rollback_source_gets_the_appimage_exclusion(self):
+        with tempfile.TemporaryDirectory() as root, cwd(root):
+            Path('src-tauri').mkdir()
+            Path('src-tauri/tauri.conf.json').write_text('{"bundle": {}}')
+            assets.prepare(type('Args', (), dict(version='0.2.0-rc.5'))())
+            rules = Path('src-tauri/.appimageignore').read_text().splitlines()
+            self.assertIn('usr/lib/libwayland-client.so.0', rules)
+
+    def test_appimage_rejects_bundled_wayland_client(self):
+        image = Path('TutaBridge.AppImage').resolve()
+
+        def extract(path, option, pattern, *, cwd):
+            self.assertEqual((path, option), (image, '--appimage-extract'))
+            for name in contents:
+                if Path(name).match(pattern):
+                    target = Path(cwd) / 'squashfs-root' / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.touch()
+
+        with patch.object(assets, 'run', side_effect=extract):
+            contents = ['usr/lib/libwayland-cursor.so.0']
+            assets.check_appimage(image)
+            contents.append('usr/lib/libwayland-client.so.0')
+            with self.assertRaisesRegex(ValueError, 'libwayland-client'):
+                assets.check_appimage(image)
+
     def test_mac_archive_keeps_app_root_and_executable_mode(self):
         with tempfile.TemporaryDirectory() as root, cwd(root):
             app = Path('target/release/bundle/macos/Test.app/Contents/MacOS')
