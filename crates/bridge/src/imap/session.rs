@@ -326,9 +326,16 @@ impl ImapSession {
     /// connection loop): Sent and Drafts are supported, nothing else.
     pub(crate) async fn append_target(&self, mailbox: &str) -> AppendTarget {
         let name = super::utf7::decode(mailbox).unwrap_or_else(|| mailbox.to_string());
-        let folder = self.store.folder_by_imap_path(&name).await;
-        match folder.and_then(|f| f.special_use).as_deref() {
-            Some("\\Sent") => AppendTarget::Sent,
+        let Some(folder) = self.store.folder_by_imap_path(&name).await else {
+            return AppendTarget::Unsupported;
+        };
+        match folder.special_use.as_deref() {
+            Some("\\Sent") => AppendTarget::Sent {
+                selected: self
+                    .selected_folder
+                    .as_ref()
+                    .is_some_and(|f| f.id == folder.id),
+            },
             Some("\\Drafts") => AppendTarget::Drafts,
             _ => AppendTarget::Unsupported,
         }
@@ -392,6 +399,25 @@ impl ImapSession {
             Some(uid) => SentCopy::Found(uid),
             None => SentCopy::Pending,
         }
+    }
+
+    /// Make the announced UID usable by the next FETCH or STORE without
+    /// requiring the client to select Sent again.
+    pub(super) async fn report_sent_copy(&mut self, uid: u32) -> String {
+        if self.seq_to_index(uid, true).is_some() {
+            return String::new();
+        }
+        // A recent STORE may not have reached the event bus yet. Keep the
+        // session's \Seen flags as well as the \Deleted flags check_new_mail keeps.
+        let unread: std::collections::HashMap<_, _> =
+            self.mails.iter().map(|m| (m.uid, m.mail.unread)).collect();
+        let updates = self.check_new_mail().await.concat();
+        for m in &mut self.mails {
+            if let Some(&was_unread) = unread.get(&m.uid) {
+                m.mail.unread = was_unread;
+            }
+        }
+        updates
     }
 
     fn cmd_capability(&self, tag: &str) -> Vec<String> {
@@ -1801,7 +1827,7 @@ fn parse_command(line: &str) -> (String, String, &str) {
 /// What an `APPEND` can do with its target mailbox.
 pub(crate) enum AppendTarget {
     /// Tuta already keeps mail sent through the bridge here.
-    Sent,
+    Sent { selected: bool },
     /// The message is saved as a draft.
     Drafts,
     /// Tuta cannot create a mail anywhere else.
@@ -3344,7 +3370,10 @@ pub(crate) mod tests {
         let session = ImapSession::new(store, backend, None, None);
 
         let target = |name| session.append_target(name);
-        assert!(matches!(target("Sent").await, AppendTarget::Sent));
+        assert!(matches!(
+            target("Sent").await,
+            AppendTarget::Sent { selected: false }
+        ));
         assert!(matches!(target("Drafts").await, AppendTarget::Drafts));
         assert!(matches!(target("INBOX").await, AppendTarget::Unsupported));
         assert!(matches!(
@@ -3372,6 +3401,77 @@ pub(crate) mod tests {
             kind: MailSetKind::Sent,
             imap_path: "Sent".into(),
             special_use: Some("\\Sent".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn append_to_sent_makes_the_uid_usable_without_reselecting_sent() {
+        for selected in ["Sent", "INBOX"] {
+            let store = MailStore::new();
+            store.set_uid_validity(77);
+            store
+                .set_folder_list(vec![inbox_folder(), sent_folder()])
+                .await;
+            store
+                .upsert_mail_in_folder("sent", stored_mail("old", 3, true))
+                .await;
+            let backend = Arc::new(MockBackend::new());
+            backend
+                .sent_ids
+                .lock()
+                .unwrap()
+                .insert("abc@client".into(), "sent-1".into());
+            let mut session = ImapSession::new(store.clone(), backend.clone(), None, None);
+            session.handle_command("t0 LOGIN user pass").await;
+            session
+                .handle_command(&format!("t1 SELECT {selected}"))
+                .await;
+            if selected == "Sent" {
+                session
+                    .handle_command("t2 UID STORE 3 +FLAGS (\\Seen \\Deleted)")
+                    .await;
+            }
+
+            // Both folders change after SELECT. APPEND should only refresh Sent.
+            store
+                .upsert_mail_in_folder("inbox", stored_mail("other", 5, false))
+                .await;
+            store
+                .upsert_mail_in_folder("sent", stored_mail("sent-1", 9, true))
+                .await;
+            let message = "Message-ID: <abc@client>\r\n\r\nBody\r\n";
+            let input = format!(
+                "a1 APPEND Sent {{{}}}\r\n{message}\r\n\
+                 a2 UID STORE 9 +FLAGS.SILENT (\\Seen)\r\n\
+                 a3 UID FETCH 3,9 (FLAGS)\r\n",
+                message.len()
+            );
+            let mut output = Vec::new();
+            crate::imap::run_connection_loop(
+                &mut input.as_bytes(),
+                &mut output,
+                &mut session,
+                &mut store.subscribe(),
+            )
+            .await
+            .unwrap();
+            let reply = String::from_utf8(output).unwrap();
+            let (updates, fetch) = reply
+                .split_once(
+                    "a1 OK [APPENDUID 77 9] APPEND completed\r\na2 OK UID STORE completed\r\n",
+                )
+                .unwrap_or_else(|| panic!("{reply}"));
+            if selected == "INBOX" {
+                assert_eq!(updates, "+ OK\r\n");
+                assert_eq!(fetch, "a3 OK UID FETCH completed\r\n");
+                continue;
+            }
+            assert_eq!(updates, "+ OK\r\n* 2 EXISTS\r\n");
+            assert!(fetch.contains("UID 3 FLAGS (\\Seen \\Deleted)"), "{reply}");
+            assert!(fetch.contains("UID 9 FLAGS (\\Seen)"), "{reply}");
+            let calls = backend.unread_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].0[0].element_id.to_string(), "sent-1");
         }
     }
 
