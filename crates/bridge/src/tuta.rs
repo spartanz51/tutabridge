@@ -47,11 +47,63 @@ pub struct FolderInfo {
 /// IMAP hierarchy delimiter used to build nested folder paths.
 pub const IMAP_DELIMITER: char = '/';
 
+/// A partial listing can add or refresh entries, never prove a deletion.
+pub struct Listing<T> {
+    pub items: Vec<T>,
+    pub complete: bool,
+}
+
+impl<T> Listing<T> {
+    fn require_complete(self) -> Result<Vec<T>, String> {
+        if self.complete {
+            Ok(self.items)
+        } else {
+            Err("Incomplete mailbox listing".into())
+        }
+    }
+
+    fn filtered(mut items: Vec<T>, valid: impl FnMut(&T) -> bool) -> Self {
+        let count = items.len();
+        items.retain(valid);
+        Self {
+            complete: items.len() == count,
+            items,
+        }
+    }
+}
+
+impl Listing<FolderInfo> {
+    fn folders(items: Vec<FolderInfo>) -> Self {
+        Self::filtered(items, |f| {
+            !f.id.is_empty() && !f.imap_path.is_empty() && !f.entries_list_id.is_empty()
+        })
+    }
+}
+
+impl Listing<Mail> {
+    fn mails(items: Vec<Mail>) -> Self {
+        Self::filtered(items, |m| {
+            m._id
+                .as_ref()
+                .is_some_and(|id| !id.element_id.as_str().is_empty())
+        })
+    }
+}
+
 /// Client name Tuta shows for the bridge's sessions in the account's session list.
 pub const CLIENT_IDENTIFIER: &str = "TutaBridge";
 
 #[async_trait::async_trait]
 pub trait MailBackend: Send + Sync {
+    /// Sync can merge a partial response. Backups still require complete lists.
+    async fn folders_for_sync(&self) -> Result<Listing<FolderInfo>, String> {
+        self.list_folders().await.map(Listing::folders)
+    }
+    async fn mails_for_sync(&self, folder: &FolderInfo) -> Result<Listing<Mail>, String> {
+        self.load_mail_ids_for_folder(folder, 0)
+            .await
+            .map(Listing::mails)
+    }
     async fn load_mail_ids_for_folder(
         &self,
         folder: &FolderInfo,
@@ -366,7 +418,7 @@ impl TutaSession {
         &self,
         entries_list_id: &tutasdk::GeneratedId,
         limit: usize,
-    ) -> Result<Vec<Mail>, ApiCallError> {
+    ) -> Result<Listing<Mail>, ApiCallError> {
         // The server rejects a single `load_range` with `count` > 1000 (400
         // Bad request). For higher user-facing `sync_limit` we page through
         // by 1000 each call, advancing the cursor with the last entry id of
@@ -426,23 +478,33 @@ impl TutaSession {
         }
 
         let mut mails = Vec::new();
+        let mut complete = true;
         for (list_id_str, element_ids) in &by_list {
             let list_id = tutasdk::GeneratedId(list_id_str.clone());
-            match self
-                .crypto_client()
-                .load_multiple::<Mail>(&list_id, element_ids)
-                .await
-            {
-                Ok(batch) => mails.extend(batch),
-                Err(e) => log::warn!(
-                    "Failed to batch load mails from list {}: {}",
-                    list_id_str,
-                    e
-                ),
+            // Match the SDK's request size. A failed page must not discard
+            // the other pages of a large folder.
+            const BATCH_SIZE: usize = 100;
+            for ids in element_ids.chunks(BATCH_SIZE) {
+                match self
+                    .crypto_client()
+                    .load_multiple::<Mail>(&list_id, ids)
+                    .await
+                {
+                    Ok(batch) => {
+                        complete &= mail_batch_complete(ids, &batch);
+                        mails.extend(batch);
+                    }
+                    Err(_) => {
+                        log::warn!("Mail batch failed, keeping cached entries");
+                        complete = false;
+                    }
+                }
             }
         }
 
-        Ok(mails)
+        let mut listing = Listing::mails(mails);
+        listing.complete &= complete;
+        Ok(listing)
     }
 
     async fn load_mail_details_impl(
@@ -1091,8 +1153,38 @@ fn self_send_cache_key(subject: &str, sender: &str, recipient: &str) -> String {
     )
 }
 
+// The SDK may silently omit IDs even on a successful request.
+fn mail_batch_complete(ids: &[tutasdk::GeneratedId], mails: &[Mail]) -> bool {
+    let returned: std::collections::HashSet<_> = mails
+        .iter()
+        .filter_map(|m| m._id.as_ref().map(|id| id.element_id.as_str()))
+        .collect();
+    ids.iter().all(|id| returned.contains(id.as_str()))
+}
+
+#[test]
+fn incomplete_mail_batch_cannot_authorize_cache_cleanup() {
+    assert!(!mail_batch_complete(
+        &[tutasdk::GeneratedId("missing".into())],
+        &[]
+    ));
+    assert!(mail_batch_complete(&[], &[]));
+    assert!(Listing::<Mail> {
+        items: vec![],
+        complete: false
+    }
+    .require_complete()
+    .is_err());
+}
+
 #[async_trait::async_trait]
 impl MailBackend for TutaSession {
+    async fn mails_for_sync(&self, folder: &FolderInfo) -> Result<Listing<Mail>, String> {
+        self.load_mail_ids_for_folder_impl(&tutasdk::GeneratedId(folder.entries_list_id.clone()), 0)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn load_mail_ids_for_folder(
         &self,
         folder: &FolderInfo,
@@ -1101,7 +1193,8 @@ impl MailBackend for TutaSession {
         let entries_list_id = tutasdk::GeneratedId(folder.entries_list_id.clone());
         self.load_mail_ids_for_folder_impl(&entries_list_id, limit)
             .await
-            .map_err(|e| format!("{e}"))
+            .map_err(|e| format!("{e}"))?
+            .require_complete()
     }
 
     async fn load_mail(&self, list_id: &str, element_id: &str) -> Result<Option<Mail>, String> {
@@ -1155,6 +1248,10 @@ impl MailBackend for TutaSession {
     }
 
     async fn list_folders(&self) -> Result<Vec<FolderInfo>, String> {
+        self.folders_for_sync().await?.require_complete()
+    }
+
+    async fn folders_for_sync(&self) -> Result<Listing<FolderInfo>, String> {
         let mailbox = self.load_mailbox().await.map_err(|e| format!("{e}"))?;
         let folder_system = self
             .load_folders(&mailbox)
@@ -1162,6 +1259,7 @@ impl MailBackend for TutaSession {
             .map_err(|e| format!("{e}"))?;
 
         let mut result = Vec::new();
+        let mut complete = true;
         for indented in folder_system.indented_list() {
             let folder = indented.folder;
             let kind = folder.kind();
@@ -1177,6 +1275,7 @@ impl MailBackend for TutaSession {
                 .as_ref()
                 .map(|id| (id.list_id.to_string(), id.element_id.to_string()))
             else {
+                complete = false;
                 continue;
             };
 
@@ -1192,9 +1291,6 @@ impl MailBackend for TutaSession {
                 }
             }
             let imap_path = segments.join(&IMAP_DELIMITER.to_string());
-            if imap_path.is_empty() {
-                continue;
-            }
 
             result.push(FolderInfo {
                 id: elem_id,
@@ -1205,7 +1301,9 @@ impl MailBackend for TutaSession {
                 special_use: system_special_use(kind).map(|s| s.to_string()),
             });
         }
-        Ok(result)
+        let mut listing = Listing::folders(result);
+        listing.complete &= complete;
+        Ok(listing)
     }
 
     async fn set_unread_status(

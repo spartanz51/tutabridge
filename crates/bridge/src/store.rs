@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -18,8 +19,9 @@ use rusqlite::{Connection, OptionalExtension};
 /// left, so a folder could hold two mails on one UID.
 const SCHEMA_VERSION: &str = "5";
 
-/// Set once every folder's mail list has been synced in full.
+/// "1" means all folders were listed. "2" also confirms orphan cleanup.
 pub(crate) const FULL_METADATA_MARKER: &str = "full_metadata_synced_v1";
+pub(crate) const SYNC_PROGRESS: &str = "partial_sync_folders_v1";
 /// v1 missed bodies saved by the event bus and on-demand IMAP fetches.
 pub(crate) const FTS_BACKFILL_MARKER: &str = "body_fts_indexed_v2";
 
@@ -199,8 +201,8 @@ impl LocalStore {
             // a folder whose re-sync fails is never retried, and the bodies
             // kept on disk are never indexed again.
             conn.execute(
-                "DELETE FROM store_meta WHERE key IN (?1, ?2)",
-                [FULL_METADATA_MARKER, FTS_BACKFILL_MARKER],
+                "DELETE FROM store_meta WHERE key IN (?1, ?2, ?3)",
+                [FULL_METADATA_MARKER, FTS_BACKFILL_MARKER, SYNC_PROGRESS],
             )?;
             // The UID counters went with `sync_state`, so every UID is about
             // to be handed out again. All of this runs before the schema
@@ -445,9 +447,9 @@ impl LocalStore {
 
     pub fn upsert_mail_metadata_batch(&self, metas: &[MailMetadata]) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx = conn.unchecked_transaction()?;
         {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO mails (element_id, list_id, folder_id, subject, sender_name,
                                     sender_address, received_date_ms, unread, has_details, uid, mail_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -478,7 +480,7 @@ impl LocalStore {
                 ])?;
             }
         }
-        conn.execute_batch("COMMIT")?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -530,6 +532,76 @@ impl LocalStore {
             .optional()?
             .unwrap_or(1);
         Ok(clamp_uid_next(next))
+    }
+
+    pub(crate) fn begin_full_sync(&self) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM store_meta WHERE key IN (?1, ?2)",
+            [FULL_METADATA_MARKER, SYNC_PROGRESS],
+        )?;
+        Ok(())
+    }
+
+    fn cached_mail_ids(&self) -> Result<HashSet<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT element_id FROM mails")?;
+        let ids = stmt.query_map([], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    fn orphaned_bodies(&self, live: &HashSet<String>) -> Result<Vec<PathBuf>, StoreError> {
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(&self.mails_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".eml.enc")) else {
+                continue;
+            };
+            if !id.is_empty() && !live.contains(id) && entry.file_type()?.is_file() {
+                paths.push(entry.path());
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Old rebuilds could leave files or Message-IDs without a mail row.
+    /// Check locally first so healthy caches need no new server listing.
+    pub(crate) fn has_orphans(&self) -> Result<bool, StoreError> {
+        let missing: bool = self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_ids WHERE element_id NOT IN (SELECT element_id FROM mails))",
+            [], |row| row.get(0),
+        )?;
+        if missing {
+            return Ok(true);
+        }
+        let cached = self.cached_mail_ids()?;
+        Ok(!self.orphaned_bodies(&cached)?.is_empty())
+    }
+
+    /// Only after every folder was listed, while catch-up events are held.
+    /// A rebuild drops mail rows, so also check files and indexes directly.
+    pub(crate) fn prune_unlisted(&self, live: &HashSet<String>) -> Result<(), StoreError> {
+        let paths = self.orphaned_bodies(live)?;
+        let cached = self.cached_mail_ids()?;
+        {
+            let conn = self.conn.lock().unwrap();
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut delete = tx.prepare("DELETE FROM mails WHERE element_id = ?1")?;
+                for id in cached.difference(live) {
+                    delete.execute([id])?;
+                }
+            }
+            tx.execute_batch(
+                "DELETE FROM message_ids WHERE element_id NOT IN (SELECT element_id FROM mails);
+                 DELETE FROM mail_fts WHERE element_id NOT IN (SELECT element_id FROM mails);",
+            )?;
+            tx.commit()?;
+        }
+        for path in paths {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
     }
 
     pub fn delete_mails_not_in(
@@ -973,6 +1045,35 @@ mod tests {
         assert!(store.knows_message_id("d@example.org"));
         store.reset().unwrap();
         assert_eq!(store.message_id_count(), 0);
+    }
+
+    #[test]
+    fn orphan_check_detects_files_without_message_ids_and_ignores_unrelated_files() {
+        let store = open_memory_store();
+        store
+            .upsert_mail_metadata(&meta("live", "inbox", 1))
+            .unwrap();
+        store.write_eml("live", "body").unwrap();
+        let tmp = store.mails_dir.join("partial.eml.enc.tmp");
+        let other = store.mails_dir.join("other.enc");
+        let subdir = store.mails_dir.join("directory.eml.enc");
+        std::fs::write(&tmp, "partial").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(!store.has_orphans().unwrap());
+        store.write_eml("gone", "body").unwrap();
+        assert!(store.has_orphans().unwrap());
+        let live = HashSet::from(["live".to_string()]);
+        store.prune_unlisted(&live).unwrap();
+        assert!(!store.has_eml("gone"));
+        assert!(store.has_eml("live"));
+        assert!(tmp.exists() && other.exists() && subdir.is_dir());
+        store
+            .remember_message_id("gone@example.org", "gone")
+            .unwrap();
+        assert!(store.has_orphans().unwrap());
+        store.prune_unlisted(&live).unwrap();
+        assert!(!store.has_orphans().unwrap());
     }
 
     #[test]
