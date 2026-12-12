@@ -171,6 +171,12 @@ closing the window exits normally instead of leaving an inaccessible app.
 Keep TutaBridge running while you use your mail client. It is the local server
 the client talks to.
 
+**mbsync (Maildir)** defaults to STARTTLS, which causes an `unexpected EOF`
+when connecting to TutaBridge. In your `IMAPAccount`, use `Port 1143` and
+`TLSType IMAPS` (`SSLType IMAPS` on mbsync 1.4) for TLS from the start.
+Point `CertificateFile` at the bridge's public certificate, for example
+`CertificateFile ~/.config/tutabridge/cert.pem` on Linux.
+
 > Search runs in your mail client. Subject, sender and date cover the whole
 > mailbox; full-text body search covers messages whose body has been downloaded
 > (enable "keep every message body offline" for full coverage).
