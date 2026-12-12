@@ -228,10 +228,11 @@ export function useBridge() {
         // may have removed the entry. Recheck before deciding to sign in.
         const saved = await readSavedSession();
         if (saved === null || (!saved && !password)) return;
-        await invoke("start_bridge", {
+        const account = await invoke<string>("start_bridge", {
           password: password || null,
           email: email || null,
         });
+        if (email) setConfig((current) => current && { ...current, email: account });
         await readSavedSession();
         setNeedsTotp(false);
         refresh();
