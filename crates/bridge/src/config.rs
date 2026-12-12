@@ -212,6 +212,37 @@ pub fn save_config(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Save the first account only if Settings has not changed during sign-in.
+pub fn save_first_account(before: &Config, signed_in: &Config) -> Result<(), String> {
+    save_first_account_at(&config_path(), before, signed_in).map_err(|e| e.to_string())
+}
+
+fn save_first_account_at(
+    path: &std::path::Path,
+    before: &Config,
+    signed_in: &Config,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut table = match std::fs::read_to_string(path) {
+        Ok(content) => toml::from_str::<toml::Table>(&content)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            toml::Table::try_from(Config::default())?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let current: Config = table.clone().try_into()?;
+    if !current.email.is_empty() || current != *before {
+        return Err("Settings changed during sign-in. Check Settings and try again.".into());
+    }
+    // Keep unrecognized settings and never copy an external password into TOML.
+    table.insert("email".into(), signed_in.email.clone().into());
+    if let Some(password) = &signed_in.bridge_password {
+        table.insert("bridge_password".into(), password.clone().into());
+    }
+    crate::fs_private::create_dir_all_private(path.parent().unwrap())?;
+    crate::fs_private::write_private(path, toml::to_string_pretty(&table)?)?;
+    Ok(())
+}
+
 /// Merge GUI-owned settings into the latest configuration on disk. Keep the
 /// TOML table intact so fields this version does not know (such as pass_path
 /// from a newer build) survive too.
@@ -562,6 +593,51 @@ strict_threading = true
 [future_settings]
 enabled = true
 "#;
+
+    #[test]
+    fn first_account_saves_the_accepted_email_and_generated_password_together() {
+        let file = Fixture::new();
+        let signed_in = Config {
+            email: "correct@example.org".into(),
+            bridge_password: Some("generated".into()),
+            ..Config::default()
+        };
+        save_first_account_at(&file.0, &Config::default(), &signed_in).unwrap();
+        assert_eq!(parse_config(&file.read()).unwrap(), signed_in);
+    }
+
+    #[test]
+    fn first_account_preserves_existing_and_unknown_settings() {
+        let file = Fixture::new();
+        file.write(&EXISTING.replace("old@tuta.io", ""));
+        let before = parse_config(&file.read()).unwrap();
+        let signed_in = Config {
+            email: "correct@example.org".into(),
+            ..before.clone()
+        };
+        save_first_account_at(&file.0, &before, &signed_in).unwrap();
+        assert_eq!(parse_config(&file.read()).unwrap(), signed_in);
+        let table: toml::Table = toml::from_str(&file.read()).unwrap();
+        assert_eq!(table["future_settings"]["enabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn first_account_never_overwrites_settings_changed_during_login() {
+        let file = Fixture::new();
+        let signed_in = Config {
+            email: "correct@example.org".into(),
+            ..Config::default()
+        };
+        for content in [
+            EXISTING,
+            "invalid [toml",
+            "email = ''\nimap_port = 2143\nsmtp_port = 1025",
+        ] {
+            file.write(content);
+            assert!(save_first_account_at(&file.0, &Config::default(), &signed_in).is_err());
+            assert_eq!(file.read(), content);
+        }
+    }
 
     #[test]
     fn merge_preserves_hidden_fields_and_applies_every_form_setting() {
