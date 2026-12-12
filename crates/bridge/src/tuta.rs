@@ -647,12 +647,11 @@ impl TutaSession {
         requested: &str,
     ) -> Result<(String, tutasdk::GeneratedId), ApiCallError> {
         let facade = self.logged_in.mail_facade();
+        let (account, alias) = sender_addresses(&self.email, requested);
 
-        let wants_other = !requested.is_empty() && !requested.eq_ignore_ascii_case(&self.email);
-
-        if wants_other {
-            match facade.get_group_id_for_mail_address(requested).await {
-                Ok(group) => return Ok((requested.to_string(), group)),
+        if let Some(alias) = alias {
+            match facade.get_group_id_for_mail_address(&alias).await {
+                Ok(group) => return Ok((alias, group)),
                 // Not an alias this account may send as. Every other error
                 // is a real failure and must not be swallowed -- falling
                 // back on a transport error would turn "the network is
@@ -670,8 +669,8 @@ impl TutaSession {
             }
         }
 
-        let group = facade.get_group_id_for_mail_address(&self.email).await?;
-        Ok((self.email.clone(), group))
+        let group = facade.get_group_id_for_mail_address(&account).await?;
+        Ok((account, group))
     }
 
     async fn send_mail_impl(&self, msg: &ParsedMessage) -> Result<(), ApiCallError> {
@@ -1611,6 +1610,15 @@ fn classify_resume_failure(e: &tutasdk::login::LoginError) -> ResumeFailure {
     }
 }
 
+/// The SDK normalizes addresses at login but looks up senders by exact match.
+/// Use the login form for both the account and any alias we need to check.
+fn sender_addresses(account: &str, requested: &str) -> (String, Option<String>) {
+    let account = account.trim().to_lowercase();
+    let requested = requested.trim().to_lowercase();
+    let alias = (!requested.is_empty() && requested != account).then_some(requested);
+    (account, alias)
+}
+
 /// Map SMTP recipients to `DraftRecipient`, falling back to the address when
 /// the display name is empty (Tuta's send service rejects empty names).
 fn build_draft_recipients(recipients: &[(String, String)]) -> Vec<DraftRecipient> {
@@ -2005,6 +2013,22 @@ mod send_tests {
             d.replyTos.is_empty(),
             "replyTos must stay empty; the server ignores it"
         );
+    }
+
+    #[test]
+    fn sender_uses_the_normalized_account_for_a_matching_or_empty_from() {
+        for from in ["me@example.org", " Me@Example.ORG ", "", "  "] {
+            let (account, alias) = sender_addresses("Me@EXAMPLE.org", from);
+            assert_eq!(account, "me@example.org");
+            assert_eq!(alias, None);
+        }
+    }
+
+    #[test]
+    fn sender_normalizes_both_the_requested_alias_and_the_fallback() {
+        let (account, alias) = sender_addresses(" Me@Example.org ", " News@EXAMPLE.org ");
+        assert_eq!(alias.as_deref(), Some("news@example.org"));
+        assert_eq!(account, "me@example.org");
     }
 
     #[test]
