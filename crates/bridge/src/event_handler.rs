@@ -287,9 +287,21 @@ async fn refresh_folder_list(
     local_store: &LocalStore,
     backend: &dyn MailBackend,
 ) {
-    match backend.list_folders().await {
-        Ok(folders) => {
+    match backend.folders_for_sync().await {
+        Ok(listing) => {
+            let mut folders = listing.items;
             let known: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
+            if !listing.complete {
+                folders.extend(
+                    store
+                        .list_folders()
+                        .await
+                        .into_iter()
+                        .filter(|f| !known.contains(&f.id)),
+                );
+                crate::sync::publish_folder_list(store, local_store, folders).await;
+                return;
+            }
             crate::sync::publish_folder_list(store, local_store, folders).await;
             let removed = store.prune_unknown_folders(&known).await;
             for fid in &removed {
@@ -965,6 +977,8 @@ mod startup_tests {
     struct OfflineBackend {
         listed: Option<Vec<Mail>>,
         archive: Option<Vec<Mail>>,
+        broken_folder: bool,
+        inbox_reads: Arc<std::sync::atomic::AtomicUsize>,
         /// How many times a body was asked for.
         details_asked: std::sync::atomic::AtomicUsize,
     }
@@ -978,6 +992,8 @@ mod startup_tests {
             if f.id == "archive" {
                 return self.archive.clone().ok_or_else(|| "offline".into());
             }
+            self.inbox_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.listed.clone().ok_or_else(|| "offline".into())
         }
         async fn load_mail(&self, _l: &str, _e: &str) -> Result<Option<Mail>, String> {
@@ -1015,6 +1031,18 @@ mod startup_tests {
         }
         async fn list_folders(&self) -> Result<Vec<FolderInfo>, String> {
             let mut folders = vec![folder()];
+            if self.broken_folder {
+                folders.push(FolderInfo {
+                    id: String::new(),
+                    ..folder()
+                });
+                folders.push(FolderInfo {
+                    id: "broken".into(),
+                    imap_path: String::new(),
+                    entries_list_id: "bad_entries".into(),
+                    ..folder()
+                });
+            }
             if self.archive.is_some() {
                 folders.push(FolderInfo {
                     id: "archive".into(),
@@ -1437,11 +1465,12 @@ mod startup_tests {
         assert_eq!(ls.folder_next_uid("target").unwrap(), 2);
     }
 
-    async fn sync_until_ready(ls: &Arc<LocalStore>, backend: OfflineBackend) {
+    async fn sync_until_ready(ls: &Arc<LocalStore>, backend: OfflineBackend) -> Arc<MailStore> {
+        let store = MailStore::new();
         let (stop, shutdown) = watch::channel(false);
         let (tx, mut rx) = watch::channel(false);
         let syncer = tokio::spawn(run_syncer(
-            MailStore::new(),
+            store.clone(),
             ls.clone(),
             Arc::new(backend),
             0,
@@ -1451,6 +1480,70 @@ mod startup_tests {
         rx.changed().await.unwrap();
         stop.send(true).unwrap();
         syncer.await.unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn partial_folders_publish_inbox_without_pruning_cached_folders() {
+        let dir = std::env::temp_dir().join(format!("tb_folders_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        ls.write_eml("unknown", "keep").unwrap();
+        let backend = || OfflineBackend {
+            listed: Some(vec![mail("fresh", 1_000_000)]),
+            broken_folder: true,
+            ..Default::default()
+        };
+        let store = sync_until_ready(&ls, backend()).await;
+        assert_eq!(store.list_folders().await.len(), 1);
+        assert_eq!(store.folder_count(FOLDER).await, 1);
+        assert!(ls.has_eml("unknown"));
+        assert!(ls.get_meta(crate::store::FULL_METADATA_MARKER).is_none());
+        let old = FolderInfo {
+            id: "old".into(),
+            imap_path: "Old".into(),
+            ..folder()
+        };
+        store.set_folder_list(vec![old.clone()]).await;
+        store.set_folder(&old.id, vec![]).await;
+        ls.upsert_mail_metadata(&mail_to_metadata(&mail("unknown", 1), &old.id, 1))
+            .unwrap();
+        refresh_folder_list(&store, &ls, &backend()).await;
+        assert!(store.folder_by_imap_path("Old").await.is_some());
+        assert!(store.folder_by_imap_path("INBOX").await.is_some());
+        assert!(ls.has_eml("unknown"));
+        drop((ls, store));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_fallback_merges_good_mails_and_preserves_cached_mails() {
+        let dir = std::env::temp_dir().join(format!("tb_fallback_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        let store = MailStore::new();
+        let mut bad = mail("bad", 3);
+        bad._id = None;
+        let backend = |mails| OfflineBackend {
+            listed: Some(mails),
+            ..Default::default()
+        };
+        sync_folder(&store, &ls, &backend(vec![mail("cached", 1)]), &folder())
+            .await
+            .unwrap();
+        ls.write_eml("cached", "keep").unwrap();
+        ls.remember_message_id("kept@example.org", "cached")
+            .unwrap();
+        sync_folder(&store, &ls, &backend(vec![bad, mail("new", 2)]), &folder())
+            .await
+            .unwrap();
+        assert_eq!(store.folder_count(FOLDER).await, 2);
+        assert_eq!(ls.load_folder_metadata(FOLDER).unwrap().len(), 2);
+        assert!(ls.has_eml("cached") && ls.knows_message_id("kept@example.org"));
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1469,16 +1562,23 @@ mod startup_tests {
         ls.index_body("gone", "orphanword").unwrap();
         let mut incomplete = kept.clone();
         incomplete._id = None;
+        let reads: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
         let backend = |archive| OfflineBackend {
             listed: Some(vec![]),
-            archive: Some(vec![archive]),
+            archive: Some(vec![archive, mail("visible", 2)]),
+            inbox_reads: reads.clone(),
             ..Default::default()
         };
+        let store = sync_until_ready(&ls, backend(incomplete.clone())).await;
+        assert_eq!(store.folder_count("archive").await, 1);
         sync_until_ready(&ls, backend(incomplete)).await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(ls.get_meta(FULL_METADATA_MARKER).is_none());
         assert!(ls.has_eml("gone"));
         assert!(ls.knows_message_id("gone@example.org"));
         sync_until_ready(&ls, backend(kept)).await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(ls.get_meta(crate::store::SYNC_PROGRESS).is_none());
         assert!(ls.get_meta(FULL_METADATA_MARKER).is_some());
         assert!(ls.has_eml("kept"));
         assert!(!ls.has_eml("gone"));

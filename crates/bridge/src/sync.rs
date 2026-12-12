@@ -7,8 +7,10 @@ use tokio::sync::{watch, RwLock};
 use tutasdk::entities::generated::tutanota::{Mail, MailDetails, TutanotaFile};
 
 use crate::mail::{extract_body_text, header_message_id, mail_to_rfc2822, strip_html};
-use crate::store::{LocalStore, MailMetadata, FTS_BACKFILL_MARKER, FULL_METADATA_MARKER};
-use crate::tuta::{FolderInfo, MailBackend};
+use crate::store::{
+    LocalStore, MailMetadata, FTS_BACKFILL_MARKER, FULL_METADATA_MARKER, SYNC_PROGRESS,
+};
+use crate::tuta::{FolderInfo, Listing, MailBackend};
 
 const INTER_REQUEST_DELAY: Duration = Duration::from_millis(150);
 const INTER_FOLDER_DELAY: Duration = Duration::from_millis(300);
@@ -506,11 +508,11 @@ pub async fn run_syncer(
     store.bodies().set_local_store(local_store.clone());
 
     // Fetch the folder list first; everything is keyed off it.
-    let folders = match retry(|| backend.list_folders()).await {
-        Ok(folders) => folders,
+    let (folders, folders_complete) = match retry(|| backend.folders_for_sync()).await {
+        Ok(listing) => (listing.items, listing.complete),
         Err(e) => {
             warn!("Could not load folder list: {e}");
-            Vec::new()
+            (Vec::new(), false)
         }
     };
     publish_folder_list(&store, &local_store, folders.clone()).await;
@@ -567,6 +569,19 @@ pub async fn run_syncer(
     let do_full_sync = (needs_bootstrap || !full_metadata_done) && !folders.is_empty();
 
     if do_full_sync {
+        // Retry incomplete folders first. A persistent gap must not force a
+        // download of every healthy folder on each restart. Never reuse this
+        // progress as proof of deletion: recheck all folders before pruning.
+        let mut completed: HashSet<String> = if needs_bootstrap {
+            HashSet::new()
+        } else {
+            local_store
+                .get_meta(SYNC_PROGRESS)
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        };
+        let (pending, verified): (Vec<_>, Vec<_>) =
+            folders.iter().partition(|f| !completed.contains(&f.id));
         // Even a previously completed sync must retry if interrupted now.
         if let Err(e) = local_store.begin_full_sync() {
             warn!("Could not clear the full-metadata marker: {e}");
@@ -576,16 +591,27 @@ pub async fn run_syncer(
         } else {
             info!("One-time full-metadata sync (completing the mailbox view)");
         }
-        let mut all_ok = true;
+        let mut all_ok = folders_complete;
         let mut live = HashSet::new();
-        for folder in &folders {
+        for folder in pending.into_iter().chain(verified) {
             if *shutdown.borrow() {
                 return;
             }
+            if !all_ok && completed.contains(&folder.id) {
+                continue;
+            }
             match sync_folder_metadata(&store, &local_store, &*backend, folder).await {
-                Ok(ids) => live.extend(ids),
+                Ok(listing) if listing.complete => {
+                    completed.insert(folder.id.clone());
+                    live.extend(listing.items);
+                }
+                Ok(_) => {
+                    completed.remove(&folder.id);
+                    all_ok = false;
+                }
                 Err(e) => {
                     warn!("Full-metadata sync failed for {}: {}", folder.imap_path, e);
+                    completed.remove(&folder.id);
                     all_ok = false;
                 }
             }
@@ -594,7 +620,15 @@ pub async fn run_syncer(
         // Only set the marker if every folder synced, so a transient failure
         // gets retried on the next launch rather than silently leaving the
         // mailbox incomplete.
-        if all_ok && !*shutdown.borrow() {
+        if !all_ok {
+            warn!("Partial mailbox listing, keeping unlisted cached mail");
+            if let Err(e) = local_store.set_meta(
+                SYNC_PROGRESS,
+                &serde_json::to_string(&completed).unwrap_or_default(),
+            ) {
+                warn!("Could not record folder progress: {e}");
+            }
+        } else if !*shutdown.borrow() {
             let ls = local_store.clone();
             match tokio::task::spawn_blocking(move || {
                 ls.prune_unlisted(&live)?;
@@ -1020,20 +1054,14 @@ async fn sync_folder_metadata(
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     folder: &FolderInfo,
-) -> Result<Vec<String>, String> {
-    // `0` = load every entry (the SDK paginates). Metadata is cheap relative
-    // to bodies (no blob fetch), so we never truncate the list.
-    let new_mails = retry(|| backend.load_mail_ids_for_folder(folder, 0)).await?;
-    if new_mails.iter().any(|m| {
-        m._id
-            .as_ref()
-            .is_none_or(|id| id.element_id.as_str().is_empty())
-    }) {
-        return Err("Missing mail ID in folder listing".into());
-    }
+) -> Result<Listing<String>, String> {
+    let Listing {
+        items: new_mails,
+        complete,
+    } = retry(|| backend.mails_for_sync(folder)).await?;
 
     let existing = store.get_folder(&folder.id).await;
-    let existing_map: HashMap<String, StoredMail> = existing
+    let mut existing_map: HashMap<String, StoredMail> = existing
         .into_iter()
         .filter_map(|m| {
             let eid = m.mail._id.as_ref()?.element_id.to_string();
@@ -1097,8 +1125,18 @@ async fn sync_folder_metadata(
     local_store
         .upsert_mail_metadata_batch(&metas_to_upsert)
         .map_err(|e| e.to_string())?;
+    if !complete {
+        for meta in &metas_to_upsert {
+            existing_map.remove(&meta.element_id);
+        }
+        updated.extend(existing_map.into_values());
+        updated.sort_by_key(|m| m.uid);
+    }
     store.set_folder(&folder.id, updated).await;
-    Ok(metas_to_upsert.into_iter().map(|m| m.element_id).collect())
+    Ok(Listing {
+        items: metas_to_upsert.into_iter().map(|m| m.element_id).collect(),
+        complete,
+    })
 }
 
 /// Event-bus fallback refreshes just one folder. Startup defers pruning
@@ -1109,8 +1147,12 @@ pub(crate) async fn sync_folder(
     backend: &dyn MailBackend,
     folder: &FolderInfo,
 ) -> Result<(), String> {
-    let ids = sync_folder_metadata(store, local_store, backend, folder).await?;
-    let current_ids: Vec<_> = ids.iter().map(String::as_str).collect();
+    let listing = sync_folder_metadata(store, local_store, backend, folder).await?;
+    if !listing.complete {
+        warn!("Partial folder refresh, keeping unlisted cached mail");
+        return Ok(());
+    }
+    let current_ids: Vec<_> = listing.items.iter().map(String::as_str).collect();
     match local_store.delete_mails_not_in(&folder.id, &current_ids) {
         Ok(deleted) => {
             for eid in &deleted {

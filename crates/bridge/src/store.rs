@@ -21,6 +21,7 @@ const SCHEMA_VERSION: &str = "5";
 
 /// "1" means all folders were listed. "2" also confirms orphan cleanup.
 pub(crate) const FULL_METADATA_MARKER: &str = "full_metadata_synced_v1";
+pub(crate) const SYNC_PROGRESS: &str = "partial_sync_folders_v1";
 /// v1 missed bodies saved by the event bus and on-demand IMAP fetches.
 pub(crate) const FTS_BACKFILL_MARKER: &str = "body_fts_indexed_v2";
 
@@ -200,8 +201,8 @@ impl LocalStore {
             // a folder whose re-sync fails is never retried, and the bodies
             // kept on disk are never indexed again.
             conn.execute(
-                "DELETE FROM store_meta WHERE key IN (?1, ?2)",
-                [FULL_METADATA_MARKER, FTS_BACKFILL_MARKER],
+                "DELETE FROM store_meta WHERE key IN (?1, ?2, ?3)",
+                [FULL_METADATA_MARKER, FTS_BACKFILL_MARKER, SYNC_PROGRESS],
             )?;
             // The UID counters went with `sync_state`, so every UID is about
             // to be handed out again. All of this runs before the schema
@@ -535,8 +536,8 @@ impl LocalStore {
 
     pub(crate) fn begin_full_sync(&self) -> Result<(), StoreError> {
         self.conn.lock().unwrap().execute(
-            "DELETE FROM store_meta WHERE key = ?1",
-            [FULL_METADATA_MARKER],
+            "DELETE FROM store_meta WHERE key IN (?1, ?2)",
+            [FULL_METADATA_MARKER, SYNC_PROGRESS],
         )?;
         Ok(())
     }
