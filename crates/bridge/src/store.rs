@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crypto_primitives::aes::InitializationVector;
+use crypto_primitives::blake3::blake3_kdf;
 use crypto_primitives::key::GenericAesKey;
 use crypto_primitives::randomizer_facade::RandomizerFacade;
 use log::{debug, warn};
@@ -24,6 +25,11 @@ pub(crate) const FTS_BACKFILL_MARKER: &str = "body_fts_indexed_v1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("Cannot open {}: {source}", path.display())]
+    Open {
+        path: PathBuf,
+        source: Box<StoreError>,
+    },
     #[error("Database error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("IO error: {0}")]
@@ -81,11 +87,66 @@ impl LocalStore {
     fn open_in_data_dir(data_dir: &Path, storage_key: GenericAesKey) -> Result<Self, StoreError> {
         crate::fs_private::create_dir_all_private(data_dir)?;
         crate::fs_private::tighten_dir(data_dir)?;
-        Self::open(
-            &data_dir.join("store.db"),
-            &data_dir.join("mails"),
-            storage_key,
-        )
+        // Aliases share a storage key. Keep the database and body files
+        // together without putting the key or an email address in paths.
+        let id = blake3_kdf(
+            &[storage_key.as_bytes()],
+            "tutabridge cache directory v1",
+            16,
+        );
+        let cache = data_dir.join(format!("cache-{}", hex::encode(id)));
+        let legacy = data_dir.join("store.db");
+        let dir = if !cache.try_exists()?
+            && legacy.try_exists()?
+            && Self::legacy_matches(&legacy, &storage_key).map_err(|source| StoreError::Open {
+                path: legacy,
+                source: Box::new(source),
+            })? {
+            data_dir
+        } else {
+            crate::fs_private::create_dir_all_private(&cache)?;
+            crate::fs_private::tighten_dir(&cache)?;
+            cache.as_path()
+        };
+        let db = dir.join("store.db");
+        Self::open(&db, &dir.join("mails"), storage_key).map_err(|source| StoreError::Open {
+            path: db,
+            source: Box::new(source),
+        })
+    }
+
+    // Probe the old shared database before changing its journal or schema.
+    // A wrong key and a damaged header can both yield SQLITE_NOTADB. Keep
+    // the original files in either case and propagate unrelated failures.
+    fn legacy_matches(db: &Path, key: &GenericAesKey) -> Result<bool, StoreError> {
+        let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::apply_key(&conn, key)?;
+        match conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE name='store_meta'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+        {
+            Ok(row) => Ok(row.is_some()),
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {
+                warn!(
+                    "Cannot decrypt {} with this key, leaving the old cache in place",
+                    db.display()
+                );
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn apply_key(conn: &Connection, storage_key: &GenericAesKey) -> Result<(), StoreError> {
+        // Our copies of the key are wiped once SQLCipher has it.
+        let hex_key = zeroize::Zeroizing::new(hex::encode(storage_key.as_bytes()));
+        let key_pragma = zeroize::Zeroizing::new(format!("x'{}'", hex_key.as_str()));
+        conn.pragma_update(None, "key", key_pragma.as_str())?;
+        Ok(())
     }
 
     pub fn open(
@@ -106,10 +167,7 @@ impl LocalStore {
         let conn = Connection::open(db_path)?;
         crate::fs_private::tighten(db_path);
 
-        // Our copies of the key are wiped once SQLCipher has it.
-        let hex_key = zeroize::Zeroizing::new(hex::encode(storage_key.as_bytes()));
-        let key_pragma = zeroize::Zeroizing::new(format!("x'{}'", hex_key.as_str()));
-        conn.pragma_update(None, "key", key_pragma.as_str())?;
+        Self::apply_key(&conn, &storage_key)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
 
         // Migrate: if the stored schema version differs, drop the cache tables.
@@ -910,6 +968,81 @@ mod tests {
     }
 
     #[test]
+    fn switching_accounts_preserves_a_legacy_cache() {
+        check_account_switch(true);
+    }
+
+    #[test]
+    fn switching_accounts_keeps_new_caches_separate() {
+        check_account_switch(false);
+    }
+
+    fn check_account_switch(legacy: bool) {
+        let dir = std::env::temp_dir().join(format!("tb-switch-{}", rand::random::<u64>()));
+        let a = test_key();
+        let b = test_key();
+        let first = if legacy {
+            LocalStore::open(&dir.join("store.db"), &dir.join("mails"), a.clone())
+        } else {
+            LocalStore::open_in_data_dir(&dir, a.clone())
+        }
+        .unwrap();
+        first.write_eml("same-id", "first").unwrap();
+        first.set_meta("account", "first").unwrap();
+        let uid_validity = first.uid_validity().unwrap();
+        drop(first);
+
+        let second = LocalStore::open_in_data_dir(&dir, b.clone()).unwrap();
+        assert_eq!(second.get_meta("account"), None);
+        assert!(!second.has_eml("same-id"));
+        second.write_eml("same-id", "second").unwrap();
+        second.set_meta("account", "second").unwrap();
+        drop(second);
+
+        let first = LocalStore::open_in_data_dir(&dir, a).unwrap();
+        assert_eq!(first.uid_validity().unwrap(), uid_validity);
+        assert_eq!(first.get_meta("account").as_deref(), Some("first"));
+        assert_eq!(first.read_eml("same-id").unwrap().as_deref(), Some("first"));
+        drop(first);
+        let second = LocalStore::open_in_data_dir(&dir, b).unwrap();
+        assert_eq!(second.get_meta("account").as_deref(), Some("second"));
+        assert_eq!(
+            second.read_eml("same-id").unwrap().as_deref(),
+            Some("second")
+        );
+        drop(second);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_account_cache_reports_its_path_and_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("tb-damaged-{}", rand::random::<u64>()));
+        let key = test_key();
+        let store = LocalStore::open_in_data_dir(&dir, key.clone()).unwrap();
+        let db = store.mails_dir.parent().unwrap().join("store.db");
+        drop(store);
+        let damaged = [42; 4096];
+        std::fs::write(&db, damaged).unwrap();
+        let error = LocalStore::open_in_data_dir(&dir, key).err().unwrap();
+        assert!(error.to_string().contains(&db.display().to_string()));
+        assert_eq!(std::fs::read(db).unwrap(), damaged);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_open_error_is_not_treated_as_an_account_switch() {
+        let dir = std::env::temp_dir().join(format!("tb-legacy-{}", rand::random::<u64>()));
+        let db = dir.join("store.db");
+        std::fs::create_dir_all(&db).unwrap();
+        let error = LocalStore::open_in_data_dir(&dir, test_key())
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(&db.display().to_string()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_index_survives_reopening_the_store() {
         let key = test_key();
         let tmp_dir =
@@ -1032,14 +1165,16 @@ mod tests {
             let store = LocalStore::open_in_data_dir(&data_dir, test_key()).unwrap();
             store.write_eml("new", "new mail").unwrap();
             assert_eq!(mode(&data_dir), 0o700);
-            assert_eq!(mode(&data_dir.join("mails")), 0o700);
+            let cache = store.mails_dir.parent().unwrap();
+            assert_eq!(mode(cache), 0o700);
+            assert_eq!(mode(&store.mails_dir), 0o700);
             for file in [
                 "store.db",
                 "store.db-wal",
                 "store.db-shm",
                 "mails/new.eml.enc",
             ] {
-                assert_eq!(mode(&data_dir.join(file)), 0o600, "{file}");
+                assert_eq!(mode(&cache.join(file)), 0o600, "{file}");
             }
             assert_eq!(mode(&fixture.0), 0o755);
         }

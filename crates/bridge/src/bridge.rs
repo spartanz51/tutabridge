@@ -339,11 +339,6 @@ impl BridgeHandle {
                 return Err(self.start_failed(msg).await);
             }
         };
-        if !local_store.verify_key() {
-            self.emit_log("Storage key changed — resetting local cache");
-            let _ = local_store.reset();
-        }
-        // Read after any reset above, which renews it.
         let uid_validity = match local_store.uid_validity() {
             Ok(uid_validity) => uid_validity,
             Err(e) => {
