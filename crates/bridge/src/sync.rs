@@ -579,13 +579,17 @@ pub async fn run_syncer(
     // overwritten. Nothing below replaces a folder.
     let _ = startup_done.send(true);
 
-    // Backfill of the full-text body index from the bodies already on disk:
-    // those downloaded before the index existed, and every readable one after
-    // a rebuild of the cache tables, which drops the index and keeps the
-    // files. Bodies `prefetch_details` downloads from here on are indexed as
-    // they arrive.
+    // Repair gaps in older indexes and rebuild a dropped index from disk.
     if local_store.get_meta(FTS_BACKFILL_MARKER).is_none() && !folders.is_empty() {
         info!("Backfilling full-text body index from cached messages…");
+        let ls = local_store.clone();
+        let known = match tokio::task::spawn_blocking(move || ls.indexed_body_ids()).await {
+            Ok(Ok(ids)) => Arc::new(ids),
+            _ => {
+                warn!("Could not list indexed bodies, checking all cached messages");
+                Arc::default()
+            }
+        };
         let mut indexed = 0usize;
         let mut all_ok = true;
         for folder in &folders {
@@ -600,6 +604,7 @@ pub async fn run_syncer(
             let ls = local_store.clone();
             let fid = folder.id.clone();
             let fpath = folder.imap_path.clone();
+            let known = known.clone();
             let (folder_indexed, folder_ok) =
                 tokio::task::spawn_blocking(move || -> (usize, bool) {
                     let mut indexed = 0usize;
@@ -611,6 +616,9 @@ pub async fn run_syncer(
                             // the file on disk is what says a body is there.
                             let mut unflagged = Vec::new();
                             for meta in &metas {
+                                if known.contains(&meta.element_id) {
+                                    continue;
+                                }
                                 match ls.read_eml(&meta.element_id) {
                                     Ok(Some(rfc)) => {
                                         if !meta.has_details {
@@ -1108,6 +1116,33 @@ pub(crate) fn index_message_id(local_store: &LocalStore, element_id: &str, detai
     }
 }
 
+/// All three sources of complete messages must index the body immediately.
+/// Once the file exists, prefetch skips it. Use the original text so we
+/// never need to decode the MIME envelope or scan attachment data.
+pub(crate) fn persist_body(
+    local_store: &LocalStore,
+    eid: &str,
+    rfc: &str,
+    details: Option<&MailDetails>,
+) {
+    if let Err(error) = local_store.write_eml(eid, rfc) {
+        warn!("Failed to persist complete message: {error}");
+    } else if let Err(error) = local_store.mark_has_details(eid) {
+        warn!("Failed to mark complete message: {error}");
+    }
+    if let Some(details) = details {
+        let html = details
+            .body
+            .compressedText
+            .as_deref()
+            .or(details.body.text.as_deref())
+            .unwrap_or("");
+        if let Err(error) = local_store.index_body(eid, &strip_html(html)) {
+            warn!("Failed to index complete message: {error}");
+        }
+    }
+}
+
 pub(crate) async fn prefetch_details(
     store: &MailStore,
     local_store: &LocalStore,
@@ -1178,22 +1213,8 @@ pub(crate) async fn prefetch_details(
             attachments.iter().map(|(f, d)| (f, d.as_slice())).collect();
         let rfc = mail_to_rfc2822(mail, details.as_ref(), &refs);
         // Only complete messages become final cache entries, including mails without a body reference.
-        if let Err(error) = local_store.write_eml(&eid, &rfc) {
-            warn!("Failed to persist complete message: {error}");
-        } else if let Err(error) = local_store.mark_has_details(&eid) {
-            warn!("Failed to mark complete message: {error}");
-        }
+        persist_body(local_store, &eid, &rfc, details.as_ref());
         if let Some(details) = &details {
-            let body_html = details
-                .body
-                .compressedText
-                .as_deref()
-                .or(details.body.text.as_deref())
-                .unwrap_or("");
-            let body_text = strip_html(body_html);
-            if let Err(error) = local_store.index_body(&eid, &body_text) {
-                warn!("Failed to index complete message: {error}");
-            }
             index_message_id(local_store, &eid, details);
         }
         store
