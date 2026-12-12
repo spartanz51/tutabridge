@@ -308,6 +308,8 @@ where
         writer.flush().await?;
 
         if session.is_logout() {
+            // Dropping the stream without TLS close_notify looks like a truncated reply to mbsync.
+            writer.shutdown().await?;
             log::log!(
                 connection_level(),
                 "IMAP session {session_id}: ended, client sent LOGOUT"
@@ -406,7 +408,13 @@ where
         let copy = session
             .sent_copy(&req.mailbox, message_id.as_deref(), SENT_COPY_WAIT)
             .await;
-        append_sent_reply(&req.tag, session.uid_validity(), &copy)
+        let (untagged, copy) = match (target, copy) {
+            (session::AppendTarget::Sent { selected: true }, session::SentCopy::Found(uid)) => {
+                session.report_sent_copy(uid).await
+            }
+            (_, copy) => (String::new(), copy),
+        };
+        untagged + &append_sent_reply(&req.tag, session.uid_validity(), &copy)
     };
     writer.write_all(resp.as_bytes()).await?;
     writer.flush().await?;
@@ -644,6 +652,29 @@ mod tests {
                 None => std::task::Poll::Ready(Ok(())), // EOF: no more scripted reads
             }
         }
+    }
+
+    #[tokio::test]
+    async fn logout_shuts_down_the_writer_after_the_tagged_reply() {
+        let mut reader = BufReader::new(&b"a1 LOGOUT\r\n"[..]);
+        let (mut writer, mut client) = tokio::io::duplex(1024);
+        let mut session = session_with_sent().await;
+        let (_tx, mut store_watch) = watch::channel(0u64);
+
+        run_connection_loop(&mut reader, &mut writer, &mut session, &mut store_watch)
+            .await
+            .unwrap();
+
+        // Keep the writer alive so only an explicit shutdown can produce EOF.
+        let mut replies = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.read_to_string(&mut replies),
+        )
+        .await
+        .expect("LOGOUT should shut down the writer")
+        .unwrap();
+        assert!(replies.ends_with("a1 OK LOGOUT completed\r\n"));
     }
 
     #[tokio::test]

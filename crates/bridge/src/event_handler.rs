@@ -287,9 +287,21 @@ async fn refresh_folder_list(
     local_store: &LocalStore,
     backend: &dyn MailBackend,
 ) {
-    match backend.list_folders().await {
-        Ok(folders) => {
+    match backend.folders_for_sync().await {
+        Ok(listing) => {
+            let mut folders = listing.items;
             let known: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
+            if !listing.complete {
+                folders.extend(
+                    store
+                        .list_folders()
+                        .await
+                        .into_iter()
+                        .filter(|f| !known.contains(&f.id)),
+                );
+                crate::sync::publish_folder_list(store, local_store, folders).await;
+                return;
+            }
             crate::sync::publish_folder_list(store, local_store, folders).await;
             let removed = store.prune_unknown_folders(&known).await;
             for fid in &removed {
@@ -393,11 +405,7 @@ async fn apply_mail_set_entry_create(
         // BODY[] without a placeholder, and the prefetch loop skips it. The
         // in-memory copy goes into the bounded body cache.
         if let Some(eml) = rfc2822 {
-            if let Err(e) = local_store.write_eml(&mail_eid, &eml) {
-                warn!("Failed to cache eml for {}: {e}", mail_eid);
-            } else if let Err(e) = local_store.mark_has_details(&mail_eid) {
-                warn!("Failed to mark has_details for {}: {e}", mail_eid);
-            }
+            crate::sync::persist_body(local_store, &mail_eid, &eml, details.as_ref());
             store.bodies().insert(
                 &mail_eid,
                 crate::body_cache::BodyEntry {
@@ -968,6 +976,9 @@ mod startup_tests {
     #[derive(Default)]
     struct OfflineBackend {
         listed: Option<Vec<Mail>>,
+        archive: Option<Vec<Mail>>,
+        broken_folder: bool,
+        inbox_reads: Arc<std::sync::atomic::AtomicUsize>,
         /// How many times a body was asked for.
         details_asked: std::sync::atomic::AtomicUsize,
     }
@@ -975,9 +986,14 @@ mod startup_tests {
     impl MailBackend for OfflineBackend {
         async fn load_mail_ids_for_folder(
             &self,
-            _f: &FolderInfo,
+            f: &FolderInfo,
             _l: usize,
         ) -> Result<Vec<Mail>, String> {
+            if f.id == "archive" {
+                return self.archive.clone().ok_or_else(|| "offline".into());
+            }
+            self.inbox_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.listed.clone().ok_or_else(|| "offline".into())
         }
         async fn load_mail(&self, _l: &str, _e: &str) -> Result<Option<Mail>, String> {
@@ -1014,7 +1030,28 @@ mod startup_tests {
             ))
         }
         async fn list_folders(&self) -> Result<Vec<FolderInfo>, String> {
-            Ok(vec![folder()])
+            let mut folders = vec![folder()];
+            if self.broken_folder {
+                folders.push(FolderInfo {
+                    id: String::new(),
+                    ..folder()
+                });
+                folders.push(FolderInfo {
+                    id: "broken".into(),
+                    imap_path: String::new(),
+                    entries_list_id: "bad_entries".into(),
+                    ..folder()
+                });
+            }
+            if self.archive.is_some() {
+                folders.push(FolderInfo {
+                    id: "archive".into(),
+                    imap_path: "Archive".into(),
+                    entries_list_id: "archive_entries".into(),
+                    ..folder()
+                });
+            }
+            Ok(folders)
         }
         async fn set_unread_status(
             &self,
@@ -1282,6 +1319,121 @@ mod startup_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn inline_body_is_searchable_as_soon_as_it_arrives() {
+        use tutasdk::entities::generated::tutanota::{Body, Recipients};
+        let dir = std::env::temp_dir().join(format!("tb_inline_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls = LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap();
+        let store = MailStore::new();
+        let inbox = folder();
+        store.set_folder_list(vec![inbox.clone()]).await;
+        let eid = "aaaaaaaaaaaa";
+        let mail = mail(eid, 1_000_000);
+        let entry = mail_set_entry_id::construct(mail.receivedDate, &id(eid));
+        let details = MailDetails {
+            _id: None,
+            sentDate: mail.receivedDate,
+            authStatus: 0,
+            replyTos: vec![],
+            recipients: Recipients {
+                _id: None,
+                toRecipients: vec![],
+                ccRecipients: vec![],
+                bccRecipients: vec![],
+            },
+            headers: None,
+            body: Body {
+                _id: None,
+                text: None,
+                compressedText: Some("<p class=\"hiddenword\">zanzibar</p>".into()),
+                _errors: Default::default(),
+            },
+        };
+        let ev = EntityUpdateEvent {
+            application: TUTANOTA_APP.into(),
+            type_id: MAIL_SET_ENTRY_TYPE_ID,
+            instance_list_id: inbox.entries_list_id.clone(),
+            instance_id: entry.0,
+            operation: Operation::Create,
+            instance: None,
+            blob_instance: None,
+        };
+        let pending = PendingMail {
+            mail,
+            details: Some(details),
+        };
+        apply_mail_set_entry_create(
+            &store,
+            &ls,
+            &OfflineBackend::default(),
+            &HashMap::from([(inbox.entries_list_id.as_str(), &inbox)]),
+            &mut HashSet::new(),
+            &mut HashMap::from([(eid.to_string(), pending)]),
+            &ev,
+        )
+        .await;
+        assert!(ls.has_eml(eid));
+        assert_eq!(ls.search_body("zanzibar").unwrap(), vec![eid]);
+        assert!(ls.search_body("hiddenword").unwrap().is_empty());
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn backfill_repairs_missing_bodies_in_a_v1_index_offline() {
+        use crate::store::{FTS_BACKFILL_MARKER, FULL_METADATA_MARKER};
+        let dir = std::env::temp_dir().join(format!("tb_fts_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        let validity = ls.uid_validity().unwrap();
+        for (uid, eid) in [(1, "indexed"), (2, "missed")] {
+            ls.upsert_mail_metadata(&mail_to_metadata(&mail(eid, 1_000_000), FOLDER, uid))
+                .unwrap();
+            ls.write_eml(eid, "Content-Type: text/plain\r\n\r\nA trip to Zanzibar.")
+                .unwrap();
+            ls.mark_has_details(eid).unwrap();
+        }
+        ls.index_body("indexed", "alreadyindexed").unwrap();
+        ls.set_event_bus_batch_id("group", "batch0").unwrap();
+        ls.set_meta(FULL_METADATA_MARKER, "1").unwrap();
+        ls.set_meta("body_fts_indexed_v1", "1").unwrap();
+        ls.set_meta("message_ids_backfilled_v1", "1").unwrap();
+        let backend = Arc::new(OfflineBackend::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (startup_tx, mut startup_rx) = watch::channel(false);
+        let syncer = tokio::spawn(run_syncer(
+            MailStore::new(),
+            ls.clone(),
+            backend.clone(),
+            0,
+            startup_tx,
+            shutdown_rx,
+        ));
+        startup_rx.changed().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while ls.get_meta(FTS_BACKFILL_MARKER).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown_tx.send(true).unwrap();
+        syncer.await.unwrap();
+        assert_eq!(ls.search_body("zanzibar").unwrap(), vec!["missed"]);
+        assert_eq!(ls.search_body("alreadyindexed").unwrap(), vec!["indexed"]);
+        assert_eq!(ls.uid_validity().unwrap(), validity);
+        assert_eq!(
+            backend
+                .details_asked
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The same arrival applied twice (a batch replayed after a crash, or a
     /// mail the sync had already listed) leaves the mail on its UID.
     #[tokio::test]
@@ -1313,6 +1465,156 @@ mod startup_tests {
         assert_eq!(ls.folder_next_uid("target").unwrap(), 2);
     }
 
+    async fn sync_until_ready(ls: &Arc<LocalStore>, backend: OfflineBackend) -> Arc<MailStore> {
+        let store = MailStore::new();
+        let (stop, shutdown) = watch::channel(false);
+        let (tx, mut rx) = watch::channel(false);
+        let syncer = tokio::spawn(run_syncer(
+            store.clone(),
+            ls.clone(),
+            Arc::new(backend),
+            0,
+            tx,
+            shutdown,
+        ));
+        rx.changed().await.unwrap();
+        stop.send(true).unwrap();
+        syncer.await.unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn partial_folders_publish_inbox_without_pruning_cached_folders() {
+        let dir = std::env::temp_dir().join(format!("tb_folders_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        ls.write_eml("unknown", "keep").unwrap();
+        let backend = || OfflineBackend {
+            listed: Some(vec![mail("fresh", 1_000_000)]),
+            broken_folder: true,
+            ..Default::default()
+        };
+        let store = sync_until_ready(&ls, backend()).await;
+        assert_eq!(store.list_folders().await.len(), 1);
+        assert_eq!(store.folder_count(FOLDER).await, 1);
+        assert!(ls.has_eml("unknown"));
+        assert!(ls.get_meta(crate::store::FULL_METADATA_MARKER).is_none());
+        let old = FolderInfo {
+            id: "old".into(),
+            imap_path: "Old".into(),
+            ..folder()
+        };
+        store.set_folder_list(vec![old.clone()]).await;
+        store.set_folder(&old.id, vec![]).await;
+        ls.upsert_mail_metadata(&mail_to_metadata(&mail("unknown", 1), &old.id, 1))
+            .unwrap();
+        refresh_folder_list(&store, &ls, &backend()).await;
+        assert!(store.folder_by_imap_path("Old").await.is_some());
+        assert!(store.folder_by_imap_path("INBOX").await.is_some());
+        assert!(ls.has_eml("unknown"));
+        drop((ls, store));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_fallback_merges_good_mails_and_preserves_cached_mails() {
+        let dir = std::env::temp_dir().join(format!("tb_fallback_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        let store = MailStore::new();
+        let mut bad = mail("bad", 3);
+        bad._id = None;
+        let backend = |mails| OfflineBackend {
+            listed: Some(mails),
+            ..Default::default()
+        };
+        sync_folder(&store, &ls, &backend(vec![mail("cached", 1)]), &folder())
+            .await
+            .unwrap();
+        ls.write_eml("cached", "keep").unwrap();
+        ls.remember_message_id("kept@example.org", "cached")
+            .unwrap();
+        sync_folder(&store, &ls, &backend(vec![bad, mail("new", 2)]), &folder())
+            .await
+            .unwrap();
+        assert_eq!(store.folder_count(FOLDER).await, 2);
+        assert_eq!(ls.load_folder_metadata(FOLDER).unwrap().len(), 2);
+        assert!(ls.has_eml("cached") && ls.knows_message_id("kept@example.org"));
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_orphans_survive_a_partial_listing_and_are_removed_after_retry() {
+        use crate::store::FULL_METADATA_MARKER;
+        let dir = std::env::temp_dir().join(format!("tb_orphans_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        ls.set_meta(FULL_METADATA_MARKER, "1").unwrap();
+        ls.set_event_bus_batch_id("group", "batch0").unwrap();
+        let kept = mail("kept", 1_000_000);
+        ls.write_eml("kept", "body").unwrap();
+        ls.write_eml("gone", "body").unwrap();
+        ls.remember_message_id("gone@example.org", "gone").unwrap();
+        ls.index_body("gone", "orphanword").unwrap();
+        let mut incomplete = kept.clone();
+        incomplete._id = None;
+        let reads: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let backend = |archive| OfflineBackend {
+            listed: Some(vec![]),
+            archive: Some(vec![archive, mail("visible", 2)]),
+            inbox_reads: reads.clone(),
+            ..Default::default()
+        };
+        let store = sync_until_ready(&ls, backend(incomplete.clone())).await;
+        assert_eq!(store.folder_count("archive").await, 1);
+        sync_until_ready(&ls, backend(incomplete)).await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(ls.get_meta(FULL_METADATA_MARKER).is_none());
+        assert!(ls.has_eml("gone"));
+        assert!(ls.knows_message_id("gone@example.org"));
+        sync_until_ready(&ls, backend(kept)).await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(ls.get_meta(crate::store::SYNC_PROGRESS).is_none());
+        assert!(ls.get_meta(FULL_METADATA_MARKER).is_some());
+        assert!(ls.has_eml("kept"));
+        assert!(!ls.has_eml("gone"));
+        assert!(!ls.knows_message_id("gone@example.org"));
+        assert!(ls.search_body("orphanword").unwrap().is_empty());
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_sync_keeps_a_mail_moved_to_a_later_folder() {
+        let dir = std::env::temp_dir().join(format!("tb_move_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        let moved = mail("moved", 1_000_000);
+        ls.upsert_mail_metadata(&mail_to_metadata(&moved, FOLDER, 1))
+            .unwrap();
+        ls.write_eml("moved", "body").unwrap();
+        ls.remember_message_id("kept@example.org", "moved").unwrap();
+        let backend = OfflineBackend {
+            listed: Some(vec![]),
+            archive: Some(vec![moved]),
+            ..Default::default()
+        };
+        sync_until_ready(&ls, backend).await;
+        assert_eq!(
+            ls.load_folder_metadata("archive").unwrap()[0].element_id,
+            "moved"
+        );
+        assert!(ls.has_eml("moved"));
+        assert!(ls.knows_message_id("kept@example.org"));
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A cache as schema 4 could leave it: two mails on one UID, a UID above
     /// the folder's counter, and everything saying the cache is complete.
     /// The first start on the new schema rebuilds the mail list with fresh
@@ -1341,6 +1643,12 @@ mod startup_tests {
             ls.write_eml(eid, &body).unwrap();
         }
         // Only `first` was flagged as having its body, and only it was indexed.
+        ls.remember_message_id("kept@example.org", "first").unwrap();
+        ls.remember_message_id("gone@example.org", "gone").unwrap();
+        ls.write_eml("gone", "deleted offline").unwrap();
+        ls.write_eml("file_only", "no message id").unwrap();
+        ls.remember_message_id("id-only@example.org", "id_only")
+            .unwrap();
         ls.mark_has_details("first").unwrap();
         ls.index_body("first", "word0 zanzibar").unwrap();
         // A body file cut short by a power loss: it no longer decrypts.
@@ -1404,6 +1712,11 @@ mod startup_tests {
         assert_eq!(uids, expected);
         assert_eq!(uid_next, 5);
         assert_eq!(ls.folder_next_uid(FOLDER).unwrap(), 5);
+        assert!(!ls.has_eml("gone"));
+        assert!(!ls.has_eml("file_only"));
+        assert!(!ls.knows_message_id("gone@example.org"));
+        assert!(!ls.knows_message_id("id-only@example.org"));
+        assert!(ls.knows_message_id("kept@example.org"));
 
         // Every readable body is found again, flagged or not before.
         let mut found = ls.search_body("zanzibar").unwrap();
@@ -1491,6 +1804,8 @@ mod startup_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ls = open(&dir);
         let kept = mail("kept", 1_000_000);
+        ls.write_eml("gone", "deleted offline").unwrap();
+        ls.remember_message_id("gone@example.org", "gone").unwrap();
         ls.upsert_mail_metadata(&mail_to_metadata(&kept, FOLDER, 1))
             .unwrap();
         ls.write_eml(
@@ -1507,6 +1822,8 @@ mod startup_tests {
 
         let ls = open(&dir);
         assert_eq!(start(&ls, None).await, 0);
+        assert!(ls.has_eml("gone"));
+        assert!(ls.knows_message_id("gone@example.org"));
         assert_eq!(ls.get_meta(FULL_METADATA_MARKER), None);
         assert_eq!(ls.get_meta(FTS_BACKFILL_MARKER), None);
 
@@ -1514,6 +1831,8 @@ mod startup_tests {
         // from here on only the missing markers say the cache is incomplete.
         ls.set_event_bus_batch_id("group", "batch1").unwrap();
         assert_eq!(start(&ls, Some(vec![kept])).await, 1);
+        assert!(!ls.has_eml("gone"));
+        assert!(!ls.knows_message_id("gone@example.org"));
         assert_eq!(ls.search_body("zanzibar").unwrap(), vec!["kept"]);
         assert!(ls.get_meta(FTS_BACKFILL_MARKER).is_some());
         let _ = std::fs::remove_dir_all(&dir);

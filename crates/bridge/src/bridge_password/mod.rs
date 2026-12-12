@@ -69,12 +69,21 @@ pub fn resolve(cfg: &Config) -> Result<Option<ResolvedPassword>, String> {
 /// `config.toml` are left untouched. Only when no password exists anywhere is
 /// a new one generated and saved to `config.toml`.
 pub fn ensure(cfg: &mut Config) -> Result<(ResolvedPassword, bool), Box<dyn std::error::Error>> {
+    let (password, generated) = prepare(cfg)?;
+    if generated {
+        save_config(cfg)?;
+    }
+    Ok((password, generated))
+}
+
+/// Prepare the password in memory. A first sign-in must not persist the
+/// proposed account until authentication, including any second factor, succeeds.
+fn prepare(cfg: &mut Config) -> Result<(ResolvedPassword, bool), String> {
     if let Some(resolved) = resolve(cfg)? {
         return Ok((resolved, false));
     }
     let password = generate_bridge_password();
     cfg.bridge_password = Some(password.clone());
-    save_config(cfg)?;
     Ok((
         ResolvedPassword {
             value: password,
@@ -112,6 +121,16 @@ pub async fn resolve_async(cfg: Config) -> Result<Option<ResolvedPassword>, Stri
     tokio::task::spawn_blocking(move || resolve(&cfg))
         .await
         .map_err(|e| format!("Bridge password worker failed: {e}"))?
+}
+
+/// Resolve authinfo or generate a password without writing the first account.
+pub async fn prepare_first_login(mut cfg: Config) -> Result<(Config, ResolvedPassword), String> {
+    tokio::task::spawn_blocking(move || {
+        let (password, _) = prepare(&mut cfg)?;
+        Ok((cfg, password))
+    })
+    .await
+    .map_err(|e| format!("Bridge password worker failed: {e}"))?
 }
 
 /// Async wrapper around [`ensure`] for async callers (GUI, service).

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -7,8 +7,10 @@ use tokio::sync::{watch, RwLock};
 use tutasdk::entities::generated::tutanota::{Mail, MailDetails, TutanotaFile};
 
 use crate::mail::{extract_body_text, header_message_id, mail_to_rfc2822, strip_html};
-use crate::store::{LocalStore, MailMetadata, FTS_BACKFILL_MARKER, FULL_METADATA_MARKER};
-use crate::tuta::{FolderInfo, MailBackend};
+use crate::store::{
+    LocalStore, MailMetadata, FTS_BACKFILL_MARKER, FULL_METADATA_MARKER, SYNC_PROGRESS,
+};
+use crate::tuta::{FolderInfo, Listing, MailBackend};
 
 const INTER_REQUEST_DELAY: Duration = Duration::from_millis(150);
 const INTER_FOLDER_DELAY: Duration = Duration::from_millis(300);
@@ -506,11 +508,11 @@ pub async fn run_syncer(
     store.bodies().set_local_store(local_store.clone());
 
     // Fetch the folder list first; everything is keyed off it.
-    let folders = match retry(|| backend.list_folders()).await {
-        Ok(folders) => folders,
+    let (folders, folders_complete) = match retry(|| backend.folders_for_sync()).await {
+        Ok(listing) => (listing.items, listing.complete),
         Err(e) => {
             warn!("Could not load folder list: {e}");
-            Vec::new()
+            (Vec::new(), false)
         }
     };
     publish_folder_list(&store, &local_store, folders.clone()).await;
@@ -541,32 +543,102 @@ pub async fn run_syncer(
             true
         }
     };
-    let full_metadata_done = local_store.get_meta(FULL_METADATA_MARKER).is_some();
+    // Older versions stamped "1" even if a rebuild left orphaned files or
+    // Message-IDs. Confirm any gaps against Tuta before removing anything.
+    const CLEAN: &str = "2";
+    let full_metadata_done = match local_store.get_meta(FULL_METADATA_MARKER).as_deref() {
+        Some(CLEAN) => true,
+        Some("1") if !needs_bootstrap && !folders.is_empty() => {
+            let ls = local_store.clone();
+            match tokio::task::spawn_blocking(move || ls.has_orphans()).await {
+                Ok(Ok(false)) => {
+                    if let Err(e) = local_store.set_meta(FULL_METADATA_MARKER, CLEAN) {
+                        warn!("Could not record cache check: {e}");
+                    }
+                    true
+                }
+                Ok(Ok(true)) => false,
+                _ => {
+                    warn!("Could not check the cache for orphaned mail, retrying next start");
+                    true
+                }
+            }
+        }
+        _ => false,
+    };
     let do_full_sync = (needs_bootstrap || !full_metadata_done) && !folders.is_empty();
 
     if do_full_sync {
+        // Retry incomplete folders first. A persistent gap must not force a
+        // download of every healthy folder on each restart. Never reuse this
+        // progress as proof of deletion: recheck all folders before pruning.
+        let mut completed: HashSet<String> = if needs_bootstrap {
+            HashSet::new()
+        } else {
+            local_store
+                .get_meta(SYNC_PROGRESS)
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        };
+        let (pending, verified): (Vec<_>, Vec<_>) =
+            folders.iter().partition(|f| !completed.contains(&f.id));
+        // Even a previously completed sync must retry if interrupted now.
+        if let Err(e) = local_store.begin_full_sync() {
+            warn!("Could not clear the full-metadata marker: {e}");
+        }
         if needs_bootstrap {
             info!("Bootstrap sync (no cached event-bus state)");
         } else {
             info!("One-time full-metadata sync (completing the mailbox view)");
         }
-        let mut all_ok = true;
-        for folder in &folders {
+        let mut all_ok = folders_complete;
+        let mut live = HashSet::new();
+        for folder in pending.into_iter().chain(verified) {
             if *shutdown.borrow() {
                 return;
             }
-            if let Err(e) = sync_folder(&store, &local_store, &*backend, folder).await {
-                warn!("Full-metadata sync failed for {}: {}", folder.imap_path, e);
-                all_ok = false;
+            if !all_ok && completed.contains(&folder.id) {
+                continue;
+            }
+            match sync_folder_metadata(&store, &local_store, &*backend, folder).await {
+                Ok(listing) if listing.complete => {
+                    completed.insert(folder.id.clone());
+                    live.extend(listing.items);
+                }
+                Ok(_) => {
+                    completed.remove(&folder.id);
+                    all_ok = false;
+                }
+                Err(e) => {
+                    warn!("Full-metadata sync failed for {}: {}", folder.imap_path, e);
+                    completed.remove(&folder.id);
+                    all_ok = false;
+                }
             }
             tokio::time::sleep(INTER_FOLDER_DELAY).await;
         }
         // Only set the marker if every folder synced, so a transient failure
         // gets retried on the next launch rather than silently leaving the
         // mailbox incomplete.
-        if all_ok {
-            if let Err(e) = local_store.set_meta(FULL_METADATA_MARKER, "1") {
-                warn!("Could not persist full-metadata marker: {e}");
+        if !all_ok {
+            warn!("Partial mailbox listing, keeping unlisted cached mail");
+            if let Err(e) = local_store.set_meta(
+                SYNC_PROGRESS,
+                &serde_json::to_string(&completed).unwrap_or_default(),
+            ) {
+                warn!("Could not record folder progress: {e}");
+            }
+        } else if !*shutdown.borrow() {
+            let ls = local_store.clone();
+            match tokio::task::spawn_blocking(move || {
+                ls.prune_unlisted(&live)?;
+                ls.set_meta(FULL_METADATA_MARKER, CLEAN)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("Could not finish cache cleanup: {e}"),
+                Err(e) => warn!("Cache cleanup task failed: {e}"),
             }
         }
     } else {
@@ -579,13 +651,17 @@ pub async fn run_syncer(
     // overwritten. Nothing below replaces a folder.
     let _ = startup_done.send(true);
 
-    // Backfill of the full-text body index from the bodies already on disk:
-    // those downloaded before the index existed, and every readable one after
-    // a rebuild of the cache tables, which drops the index and keeps the
-    // files. Bodies `prefetch_details` downloads from here on are indexed as
-    // they arrive.
+    // Repair gaps in older indexes and rebuild a dropped index from disk.
     if local_store.get_meta(FTS_BACKFILL_MARKER).is_none() && !folders.is_empty() {
         info!("Backfilling full-text body index from cached messages…");
+        let ls = local_store.clone();
+        let known = match tokio::task::spawn_blocking(move || ls.indexed_body_ids()).await {
+            Ok(Ok(ids)) => Arc::new(ids),
+            _ => {
+                warn!("Could not list indexed bodies, checking all cached messages");
+                Arc::default()
+            }
+        };
         let mut indexed = 0usize;
         let mut all_ok = true;
         for folder in &folders {
@@ -600,6 +676,7 @@ pub async fn run_syncer(
             let ls = local_store.clone();
             let fid = folder.id.clone();
             let fpath = folder.imap_path.clone();
+            let known = known.clone();
             let (folder_indexed, folder_ok) =
                 tokio::task::spawn_blocking(move || -> (usize, bool) {
                     let mut indexed = 0usize;
@@ -611,6 +688,9 @@ pub async fn run_syncer(
                             // the file on disk is what says a body is there.
                             let mut unflagged = Vec::new();
                             for meta in &metas {
+                                if known.contains(&meta.element_id) {
+                                    continue;
+                                }
                                 match ls.read_eml(&meta.element_id) {
                                     Ok(Some(rfc)) => {
                                         if !meta.has_details {
@@ -969,18 +1049,19 @@ fn persisted_uid_next(local_store: &LocalStore, folder_id: &str) -> u32 {
 /// flags) — every message, not a `sync_limit`-capped slice. This is what
 /// makes the whole mailbox visible over IMAP; message *bodies* are fetched
 /// separately and lazily (see [`prefetch_details`] + on-demand FETCH).
-pub(crate) async fn sync_folder(
+async fn sync_folder_metadata(
     store: &MailStore,
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     folder: &FolderInfo,
-) -> Result<(), String> {
-    // `0` = load every entry (the SDK paginates). Metadata is cheap relative
-    // to bodies (no blob fetch), so we never truncate the list.
-    let new_mails = retry(|| backend.load_mail_ids_for_folder(folder, 0)).await?;
+) -> Result<Listing<String>, String> {
+    let Listing {
+        items: new_mails,
+        complete,
+    } = retry(|| backend.mails_for_sync(folder)).await?;
 
     let existing = store.get_folder(&folder.id).await;
-    let existing_map: HashMap<String, StoredMail> = existing
+    let mut existing_map: HashMap<String, StoredMail> = existing
         .into_iter()
         .filter_map(|m| {
             let eid = m.mail._id.as_ref()?.element_id.to_string();
@@ -1002,10 +1083,7 @@ pub(crate) async fn sync_folder(
         let refs: Vec<&str> = new_element_ids.iter().map(|s| s.as_str()).collect();
         local_store
             .allocate_folder_uids(&folder.id, &refs)
-            .unwrap_or_else(|e| {
-                warn!("Failed to allocate UIDs for {}: {}", folder.imap_path, e);
-                std::collections::HashMap::new()
-            })
+            .map_err(|e| e.to_string())?
     };
 
     let mut updated = Vec::with_capacity(new_mails.len());
@@ -1044,14 +1122,37 @@ pub(crate) async fn sync_folder(
         metas_to_upsert.push(mail_to_metadata(mail, &folder.id, uid));
     }
 
-    if let Err(e) = local_store.upsert_mail_metadata_batch(&metas_to_upsert) {
-        warn!("Failed to persist metadata for {}: {}", folder.imap_path, e);
+    local_store
+        .upsert_mail_metadata_batch(&metas_to_upsert)
+        .map_err(|e| e.to_string())?;
+    if !complete {
+        for meta in &metas_to_upsert {
+            existing_map.remove(&meta.element_id);
+        }
+        updated.extend(existing_map.into_values());
+        updated.sort_by_key(|m| m.uid);
     }
+    store.set_folder(&folder.id, updated).await;
+    Ok(Listing {
+        items: metas_to_upsert.into_iter().map(|m| m.element_id).collect(),
+        complete,
+    })
+}
 
-    let current_ids: Vec<&str> = new_mails
-        .iter()
-        .filter_map(|m| m._id.as_ref().map(|id| id.element_id.as_str()))
-        .collect();
+/// Event-bus fallback refreshes just one folder. Startup defers pruning
+/// until it knows whether another folder contains a moved mail.
+pub(crate) async fn sync_folder(
+    store: &MailStore,
+    local_store: &LocalStore,
+    backend: &dyn MailBackend,
+    folder: &FolderInfo,
+) -> Result<(), String> {
+    let listing = sync_folder_metadata(store, local_store, backend, folder).await?;
+    if !listing.complete {
+        warn!("Partial folder refresh, keeping unlisted cached mail");
+        return Ok(());
+    }
+    let current_ids: Vec<_> = listing.items.iter().map(String::as_str).collect();
     match local_store.delete_mails_not_in(&folder.id, &current_ids) {
         Ok(deleted) => {
             for eid in &deleted {
@@ -1075,8 +1176,6 @@ pub(crate) async fn sync_folder(
             folder.imap_path, e
         ),
     }
-
-    store.set_folder(&folder.id, updated).await;
 
     Ok(())
 }
@@ -1104,6 +1203,33 @@ pub(crate) fn index_message_id(local_store: &LocalStore, element_id: &str, detai
     if let Some(message_id) = header_message_id(details) {
         if let Err(error) = local_store.remember_message_id(&message_id, element_id) {
             warn!("Failed to index message id for {element_id}: {error}");
+        }
+    }
+}
+
+/// All three sources of complete messages must index the body immediately.
+/// Once the file exists, prefetch skips it. Use the original text so we
+/// never need to decode the MIME envelope or scan attachment data.
+pub(crate) fn persist_body(
+    local_store: &LocalStore,
+    eid: &str,
+    rfc: &str,
+    details: Option<&MailDetails>,
+) {
+    if let Err(error) = local_store.write_eml(eid, rfc) {
+        warn!("Failed to persist complete message: {error}");
+    } else if let Err(error) = local_store.mark_has_details(eid) {
+        warn!("Failed to mark complete message: {error}");
+    }
+    if let Some(details) = details {
+        let html = details
+            .body
+            .compressedText
+            .as_deref()
+            .or(details.body.text.as_deref())
+            .unwrap_or("");
+        if let Err(error) = local_store.index_body(eid, &strip_html(html)) {
+            warn!("Failed to index complete message: {error}");
         }
     }
 }
@@ -1178,22 +1304,8 @@ pub(crate) async fn prefetch_details(
             attachments.iter().map(|(f, d)| (f, d.as_slice())).collect();
         let rfc = mail_to_rfc2822(mail, details.as_ref(), &refs);
         // Only complete messages become final cache entries, including mails without a body reference.
-        if let Err(error) = local_store.write_eml(&eid, &rfc) {
-            warn!("Failed to persist complete message: {error}");
-        } else if let Err(error) = local_store.mark_has_details(&eid) {
-            warn!("Failed to mark complete message: {error}");
-        }
+        persist_body(local_store, &eid, &rfc, details.as_ref());
         if let Some(details) = &details {
-            let body_html = details
-                .body
-                .compressedText
-                .as_deref()
-                .or(details.body.text.as_deref())
-                .unwrap_or("");
-            let body_text = strip_html(body_html);
-            if let Err(error) = local_store.index_body(&eid, &body_text) {
-                warn!("Failed to index complete message: {error}");
-            }
             index_message_id(local_store, &eid, details);
         }
         store

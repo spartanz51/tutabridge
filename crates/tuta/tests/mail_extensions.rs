@@ -804,7 +804,7 @@ fn mailbox_with_folder_list(list: &str) -> MailBox {
 }
 
 #[tokio::test]
-async fn folders_load_and_nest_under_their_parents() {
+async fn folders_load_and_nest_under_their_parents_across_pages() {
     let session = session().await;
     let mail = fixture_mail(&session).await;
     let group_key = mail_group_key(&session, &mail).await;
@@ -839,11 +839,18 @@ async fn folders_load_and_nest_under_their_parents() {
     let sets = serde_json::json!([
         folder("inbox", "", 1, None),
         folder("work", "Work", 0, None),
-        folder("projects", "Projects", 0, Some("work")),
     ]);
     session.server.respond(
-        "http://localhost:9000/rest/tutanota/MailSet/folders?start=------------&count=100&reverse=false",
+        "http://localhost:9000/rest/tutanota/MailSet/folders?start=------------&count=1000&reverse=false",
         &sets,
+    );
+    session.server.respond(
+        "http://localhost:9000/rest/tutanota/MailSet/folders?start=work&count=1000&reverse=false",
+        &serde_json::json!([folder("projects", "Projects", 0, Some("work"))]),
+    );
+    session.server.respond(
+        "http://localhost:9000/rest/tutanota/MailSet/folders?start=projects&count=1000&reverse=false",
+        &serde_json::json!([]),
     );
 
     let folders = session

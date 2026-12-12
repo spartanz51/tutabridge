@@ -46,6 +46,10 @@ def prepare(args):
     cfg['version'] = app_version(args.version)
     cfg['bundle']['createUpdaterArtifacts'] = False
     p.write_text(json.dumps(cfg, indent=2) + '\n')
+    # A rollback can build a source revision from before the Wayland exclusion.
+    ignore = p.with_name('.appimageignore')
+    if not ignore.exists():
+        shutil.copyfile(Path(__file__).resolve().parents[1] / ignore, ignore)
 
 
 def one(pattern):
@@ -53,6 +57,16 @@ def one(pattern):
     if len(matches) != 1:
         raise ValueError(f'Expected one bundle matching {pattern}, found {len(matches)}')
     return matches[0]
+
+
+def check_appimage(image):
+    # Mesa comes from the host. An older Wayland client can prevent WebKit
+    # from creating its EGL display and leave the window blank (#138).
+    pattern = 'usr/lib/libwayland-client.so*'
+    with tempfile.TemporaryDirectory() as tmp:
+        run(image.resolve(), '--appimage-extract', pattern, cwd=tmp)
+        if any((Path(tmp) / 'squashfs-root').glob(pattern)):
+            raise ValueError('AppImage must use the host libwayland-client')
 
 
 def collect(args):
@@ -79,6 +93,8 @@ def collect(args):
     for name, source in files.items():
         if source.is_symlink() or not source.is_file() or source.stat().st_size == 0:
             raise ValueError(f'Missing or invalid asset: {name}')
+        if name == PAYLOADS['linux-x86_64']:
+            check_appimage(source)
         shutil.copy2(source, dest / name)
 
 

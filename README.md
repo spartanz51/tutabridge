@@ -171,6 +171,12 @@ closing the window exits normally instead of leaving an inaccessible app.
 Keep TutaBridge running while you use your mail client. It is the local server
 the client talks to.
 
+**mbsync (Maildir)** defaults to STARTTLS, which causes an `unexpected EOF`
+when connecting to TutaBridge. In your `IMAPAccount`, use `Port 1143` and
+`TLSType IMAPS` (`SSLType IMAPS` on mbsync 1.4) for TLS from the start.
+Point `CertificateFile` at the bridge's public certificate, for example
+`CertificateFile ~/.config/tutabridge/cert.pem` on Linux.
+
 > Search runs in your mail client. Subject, sender and date cover the whole
 > mailbox; full-text body search covers messages whose body has been downloaded
 > (enable "keep every message body offline" for full coverage).
@@ -254,10 +260,14 @@ Config and cache live under your platform's app-data directory. On macOS that is
 `~/Library/Application Support/tutabridge/`:
 
 ```
-config.toml          account + ports + bridge_password + sync_limit
-store.db             SQLCipher metadata + full-text body index
-mails/<id>.eml.enc   per-mail encrypted bodies
+config.toml                       account + ports + bridge_password + sync_limit
+cache-<id>/store.db               SQLCipher metadata + full-text body index
+cache-<id>/mails/<mail>.eml.enc   per-mail encrypted bodies
 ```
+
+Each storage key has its own cache. Switching accounts keeps the previous
+cache on disk. Older installations keep using the original `store.db` and
+`mails/` in place when the signed-in account can decrypt them.
 
 `sync_limit` controls how many recent message bodies are kept offline. The full
 mailbox is always listed and metadata-searchable regardless. Set it to `0` (or
