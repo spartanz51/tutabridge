@@ -408,7 +408,13 @@ where
         let copy = session
             .sent_copy(&req.mailbox, message_id.as_deref(), SENT_COPY_WAIT)
             .await;
-        append_sent_reply(&req.tag, session.uid_validity(), &copy)
+        let (untagged, copy) = match (target, copy) {
+            (session::AppendTarget::Sent { selected: true }, session::SentCopy::Found(uid)) => {
+                session.report_sent_copy(uid).await
+            }
+            (_, copy) => (String::new(), copy),
+        };
+        untagged + &append_sent_reply(&req.tag, session.uid_validity(), &copy)
     };
     writer.write_all(resp.as_bytes()).await?;
     writer.flush().await?;
