@@ -31,7 +31,7 @@ fn main() {
     let activity_rx = handle.subscribe_activity();
     let shared = Arc::new(Mutex::new(handle));
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Reopening the launcher restores the background instance instead
         // of starting another bridge on the same IMAP/SMTP ports.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -69,6 +69,8 @@ fn main() {
             }
             create_main_window(app)?;
             if let Err(error) = tray::setup(app) {
+                #[cfg(target_os = "macos")]
+                app.set_activation_policy(tauri::ActivationPolicy::Regular);
                 log::warn!("Tray unavailable; closing the window will exit: {error}");
             }
 
@@ -99,14 +101,21 @@ fn main() {
         })
         .on_window_event(tray::on_window_event)
         .build(tauri::generate_context!())
-        .expect("error building TutaBridge")
-        .run(|_app, _event| {
-            // The Dock can reopen an already-running macOS app too.
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = _event {
-                tray::show_main_window(_app);
-            }
-        });
+        .expect("error building TutaBridge");
+
+    #[cfg(target_os = "macos")]
+    let app = {
+        let mut app = app;
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        app
+    };
+
+    app.run(|_app, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = _event {
+            tray::show_main_window(_app);
+        }
+    });
 }
 
 async fn auto_start(state: Arc<Mutex<BridgeHandle>>) {
