@@ -94,6 +94,14 @@ The build is not code-signed, so the first launch needs one click to allow it:
 [`tutabridge-git`](https://aur.archlinux.org/packages/tutabridge-git),
 e.g. `yay -S tutabridge-desktop-bin`.
 
+**Nix (community-maintained):** [`tutabridge-nix`](https://github.com/ninjapanzer/tutabridge-nix),
+e.g. `nix run github:ninjapanzer/tutabridge-nix#tutabridge-desktop` or
+`nix profile add github:ninjapanzer/tutabridge-nix#tutabridge-cli`:
+
+* `#tutabridge-cli`, `#tutabridge-desktop`, `#tutabridge-all`: the latest release
+* `#tutabridge-cli-rc`, `#tutabridge-desktop-rc`, `#tutabridge-all-rc`: release candidates
+* `#tutabridge-cli-nightly`, `#tutabridge-desktop-nightly`, `#tutabridge-all-nightly`: `develop`, nightly
+
 ### Docker
 
 ```sh
