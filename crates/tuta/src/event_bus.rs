@@ -320,6 +320,7 @@ impl EventBusClient {
 
             // Read frames until the connection closes.
             let mut close_hint: Option<CloseAction> = None;
+            let mut read_deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
             let close_reason = loop {
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -333,8 +334,10 @@ impl EventBusClient {
                             break "heartbeat-send-failed";
                         }
                         debug!("ws heartbeat ping sent");
+                        // Only an incoming frame resets the read deadline.
+                        continue;
                     }
-                    frame = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => match frame {
+                    frame = tokio::time::timeout_at(read_deadline, stream.next()) => match frame {
                         Err(_) => {
                             warn!(
                                 "ws: no frame for {}s, forcing reconnect (probable zombie socket)",
@@ -375,6 +378,7 @@ impl EventBusClient {
                         Ok(Some(Ok(_))) => {}
                     },
                 }
+                read_deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
             };
             heartbeat.abort();
             debug!("ws inner loop exited: {close_reason}");
@@ -1145,6 +1149,41 @@ mod tests {
             Err(EventBusError::Stopped)
         ));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outgoing_pings_do_not_keep_a_silent_connection_alive() {
+        let (port, server) = serve_once(|socket| async move {
+            // Keep the connection open without reading pings (which would trigger pongs).
+            tokio::time::sleep(IDLE_TIMEOUT * 2).await;
+            drop(socket);
+        })
+        .await;
+        let client = client_for(port);
+        let mut state = client.state();
+        let (tx, _rx) = mpsc::channel(8);
+        let (stop, shutdown) = watch::channel(false);
+        let running = tokio::spawn(async move {
+            client
+                .run("token".into(), "user".into(), tx, shutdown)
+                .await
+        });
+
+        wait_for(&mut state, WsState::Connected).await;
+        tokio::time::pause();
+        tokio::time::timeout(
+            IDLE_TIMEOUT + Duration::from_secs(1),
+            wait_for(&mut state, WsState::Reconnecting),
+        )
+        .await
+        .expect("no reconnect after the read timeout");
+
+        stop.send(true).unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(EventBusError::Stopped)
+        ));
+        server.abort();
     }
 
     #[tokio::test]
