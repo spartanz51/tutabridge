@@ -374,9 +374,6 @@ impl EventBusClient {
                             },
                             Err(e) => warn!("ws parse: {e}"),
                         },
-                        Ok(Some(Ok(Message::Ping(p)))) => {
-                            let _ = stream.send(Message::Pong(p)).await;
-                        }
                         Ok(Some(Ok(Message::Pong(_)))) => {
                             debug!("ws pong received");
                         }
@@ -390,6 +387,7 @@ impl EventBusClient {
                             close_hint = Some(action);
                             break "close-frame";
                         }
+                        // Tungstenite queues pongs and flushes them on the next read.
                         Ok(Some(Ok(_))) => {}
                     },
                 }
@@ -1051,6 +1049,7 @@ mod tests {
                 .unwrap();
             socket.send(Message::Text(BATCH.into())).await.unwrap();
             socket.send(Message::Ping(vec![1, 2, 3])).await.unwrap();
+            let pong = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
             // An unreadable message, a pong and a binary frame are skipped.
             socket
                 .send(Message::Text("entityUpdate;{".into()))
@@ -1062,15 +1061,8 @@ mod tests {
                 .send(Message::Text("initialSyncWorkEstimate;7".into()))
                 .await
                 .unwrap();
-            let mut pong = None;
-            while let Some(Ok(frame)) = socket.next().await {
-                match frame {
-                    Message::Pong(payload) => pong = Some(payload),
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-            assert_eq!(pong, Some(vec![1, 2, 3]));
+            assert!(matches!(pong, Ok(Some(Ok(Message::Pong(data)))) if data == [1, 2, 3]));
+            assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
         })
         .await;
         let client = Arc::new(client_for(port));
@@ -1295,11 +1287,7 @@ mod tests {
         });
 
         let client = client_for(port);
-        client
-            .last_batch_ids()
-            .lock()
-            .unwrap()
-            .insert("group-1".into(), "batch-42".into());
+        let ids = client.last_batch_ids();
         let mut state = client.state();
         let (tx, mut rx) = mpsc::channel(8);
         let (stop, shutdown) = watch::channel(false);
@@ -1310,6 +1298,9 @@ mod tests {
         });
 
         wait_for(&mut state, WsState::Connected).await;
+        ids.lock()
+            .unwrap()
+            .insert("group-1".into(), "batch-42".into());
         tokio::time::pause();
         tokio::time::timeout(
             IDLE_TIMEOUT + Duration::from_secs(1),
