@@ -1,7 +1,7 @@
 //! Outbound rate governor for all Tuta API traffic.
 //!
 //! Every SDK request is routed through one [`GovernedRestClient`] so the bridge
-//! cannot flood the Tuta API. It enforces two things neither the raw HTTP
+//! cannot flood the Tuta API. It enforces three things neither the raw HTTP
 //! client nor the SDK's own suspension layer provide:
 //!
 //! 1. **Bounded concurrency.** At most [`MAX_IN_FLIGHT`] requests run at once,
@@ -13,6 +13,8 @@
 //!    header when present and otherwise applies an escalating default backoff.
 //!    The SDK's built-in `SuspendableRestClient` arms nothing when a 429 carries
 //!    no header, which let the bridge keep hammering a rate-limited server.
+//! 3. **Request deadlines.** A silent server must not hold a permit or
+//!    stop the event handler indefinitely.
 //!
 //! Because a 429 is returned to the caller *and* arms the gate, the existing
 //! retry layers (`sync::retry`, attachment retries) become self-correcting:
@@ -34,6 +36,8 @@ use tutasdk::bindings::rest_client::{
 
 /// Maximum number of Tuta API requests in flight at once.
 const MAX_IN_FLIGHT: usize = 4;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 /// First step of the default backoff, used when the server throttles without
 /// telling us how long to wait.
 const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(2);
@@ -48,7 +52,20 @@ const MAX_SERVER_BACKOFF: Duration = Duration::from_secs(300);
 const RETRY_AFTER_HEADER: &str = "retry-after";
 const SUSPENSION_TIME_HEADER: &str = "suspension-time";
 
-/// A [`RestClient`] decorator enforcing bounded concurrency and 429/503 backoff.
+// The SDK buffers the entire response, so we cannot reset a timer per chunk.
+// Blob reads and writes carry a token. Draft bodies use the entity and service APIs.
+fn request_timeout(url: &str) -> Duration {
+    if url.contains("blobAccessToken=")
+        || url.contains("/rest/tutanota/MailDetailsDraft/")
+        || url.contains("/rest/tutanota/draftservice")
+    {
+        TRANSFER_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    }
+}
+
+/// A [`RestClient`] decorator enforcing concurrency, backoff and request deadlines.
 pub struct GovernedRestClient {
     inner: Arc<dyn RestClient>,
     permits: Arc<Semaphore>,
@@ -156,7 +173,15 @@ impl RestClient for GovernedRestClient {
             .expect("rate governor semaphore is never closed");
         self.wait_out_suspension().await;
 
-        let result = self.inner.request_binary(url, method, options).await;
+        let deadline = request_timeout(&url);
+        let result =
+            tokio::time::timeout(deadline, self.inner.request_binary(url, method, options))
+                .await
+                .map_err(|_| {
+                    // URLs can contain access tokens.
+                    log::warn!("Tuta HTTP request timed out after {deadline:?}");
+                    RestClientError::NetworkError
+                })?;
 
         if let Ok(ref resp) = result {
             if let Some(server_secs) = throttle_delay(resp) {
@@ -316,6 +341,108 @@ mod tests {
             peak <= MAX_IN_FLIGHT,
             "peak in-flight {peak} exceeded cap {MAX_IN_FLIGHT}"
         );
+    }
+
+    async fn stalled_http_request(response: &[u8]) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tutasdk::net::native_rest_client::NativeRestClient;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/rest/tutanota/Mail/list/id",
+            listener.local_addr().unwrap()
+        );
+        let client = GovernedRestClient::new(Arc::new(NativeRestClient::try_new().unwrap()));
+        let start = Instant::now();
+        let mut request = client.request_binary(url, HttpMethod::GET, opts());
+        // Keep the connection open. Only switch to virtual time once the
+        // request has reached the server, so the clock cannot outrun TCP.
+        let _socket = tokio::select! {
+            result = &mut request => panic!("request finished early: {result:?}"),
+            socket = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut method = [0; 3];
+                socket.read_exact(&mut method).await.unwrap();
+                assert_eq!(&method, b"GET");
+                socket.write_all(response).await.unwrap();
+                socket
+            } => socket,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("no HTTP request"),
+        };
+        assert_eq!(client.permits.available_permits(), MAX_IN_FLIGHT - 1);
+        tokio::time::pause();
+        let result = tokio::time::timeout(REQUEST_TIMEOUT + Duration::from_secs(1), request)
+            .await
+            .expect("stalled request held its permit past the deadline");
+        assert_eq!(result.unwrap_err(), RestClientError::NetworkError);
+        assert!(start.elapsed() >= REQUEST_TIMEOUT);
+        assert_eq!(client.permits.available_permits(), MAX_IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn silent_http_server_releases_permit_on_timeout() {
+        stalled_http_request(b"").await;
+    }
+
+    #[tokio::test]
+    async fn stalled_http_body_releases_permit_on_timeout() {
+        stalled_http_request(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_permit_and_backoff_does_not_spend_the_request_deadline() {
+        let client = GovernedRestClient::new(Arc::new(CountingClient {
+            in_flight: Arc::default(),
+            max_seen: Arc::default(),
+            status: 200,
+        }));
+        let permits = client
+            .permits
+            .acquire_many(MAX_IN_FLIGHT as u32)
+            .await
+            .unwrap();
+        let wait = async {
+            tokio::time::sleep(REQUEST_TIMEOUT * 2).await;
+            client.suspend_for(MAX_SERVER_BACKOFF).await;
+            drop(permits);
+        };
+        let request = client.request_binary("u".into(), HttpMethod::GET, opts());
+        let (_, result) = tokio::join!(wait, request);
+        assert_eq!(result.unwrap().status, 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_bodies_attachments_and_drafts_can_finish() {
+        struct SlowClient;
+        #[async_trait]
+        impl RestClient for SlowClient {
+            async fn request_binary(
+                &self,
+                _url: String,
+                _method: HttpMethod,
+                _options: RestClientOptions,
+            ) -> Result<RestResponse, RestClientError> {
+                tokio::time::sleep(REQUEST_TIMEOUT * 2).await;
+                Ok(resp(200, &[]))
+            }
+        }
+        let client = GovernedRestClient::new(Arc::new(SlowClient));
+        for (method, path) in [
+            (
+                HttpMethod::GET,
+                "/rest/storage/blobservice?blobAccessToken=t",
+            ),
+            (
+                HttpMethod::GET,
+                "/rest/tutanota/maildetailsblob/list?ids=id&blobAccessToken=t",
+            ),
+            (HttpMethod::GET, "/rest/tutanota/MailDetailsDraft/list/id"),
+            (HttpMethod::POST, "/rest/tutanota/draftservice"),
+        ] {
+            let result = client.request_binary(path.into(), method, opts()).await;
+            assert_eq!(result.unwrap().status, 200);
+        }
     }
 
     #[tokio::test]

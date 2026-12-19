@@ -14,7 +14,7 @@
 //! `sync_folder` only runs as a safety-net fallback (decode failure,
 //! unknown folder, `load_mail` error).
 //!
-//! After each batch the `(group_id, batch_id)` pair is persisted so the
+//! After each complete batch the `(group_id, batch_id)` pair is persisted so the
 //! next reconnect can resume from there via `groupsToLastEventBatchIds`.
 
 use std::collections::{HashMap, HashSet};
@@ -71,13 +71,16 @@ pub async fn run_event_handler(
         }
         _ = startup_done.wait_for(|done| *done) => {}
     }
+    let mut pending_replays = HashMap::new();
     loop {
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
-                let new_mail = process(&store, &local_store, &*backend, &last_batch_ids, msg).await;
+                let new_mail = process(
+                    &store, &local_store, &*backend, &last_batch_ids, &mut pending_replays, msg,
+                ).await;
                 if let Some(activity) = &activity {
                     for folder in new_mail {
                         activity.emit(crate::activity::ActivityEvent::NewMail { folder });
@@ -94,6 +97,7 @@ async fn process(
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     last_batch_ids: &Mutex<HashMap<String, String>>,
+    pending_replays: &mut HashMap<String, String>,
     msg: EventBusMessage,
 ) -> Vec<String> {
     let batch = match msg {
@@ -107,7 +111,29 @@ async fn process(
         _ => return Vec::new(),
     };
 
-    let new_mail = apply_batch(store, local_store, backend, &batch).await;
+    let (new_mail, complete) = apply_batch(store, local_store, backend, &batch).await;
+
+    // Keep applying live events, but never let a later batch skip the first
+    // failed batch of this group in the next reconnect's catch-up request.
+    if let Some(first) = pending_replays.get(&batch.group_id) {
+        if first != &batch.batch_id {
+            return new_mail;
+        }
+    }
+    if !complete {
+        if crate::util::lock_recover(last_batch_ids).contains_key(&batch.group_id) {
+            warn!("Incomplete event batch, keeping the previous cursor for replay");
+            pending_replays.insert(batch.group_id, batch.batch_id);
+        } else {
+            // Tuta only replays groups for which we can supply a prior ID.
+            warn!("Incomplete first event batch, requesting full sync on next start");
+            if let Err(e) = local_store.begin_full_sync() {
+                warn!("Could not schedule full sync: {e}");
+            }
+        }
+        return new_mail;
+    }
+    pending_replays.remove(&batch.group_id);
 
     // Advance the in-memory catch-up state and persist it. The two must stay
     // in sync — the in-memory map drives the next reconnect's query string,
@@ -192,7 +218,7 @@ async fn apply_batch(
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     batch: &EntityUpdateBatch,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let Bucketed {
         mail_set_entry_creates,
         mail_set_entry_deletes,
@@ -204,13 +230,18 @@ async fn apply_batch(
     // A MailSet event means the user added / renamed / deleted a folder in
     // the webmail. Refresh the list first so a brand-new folder is known
     // before we try to apply MailSetEntry events that reference it.
-    if folder_list_dirty {
-        refresh_folder_list(store, local_store, backend).await;
-    }
+    let mut complete = !folder_list_dirty || refresh_folder_list(store, local_store, backend).await;
 
     // Snapshot the folder list once; the delta path matches events to
     // folders by `entries_list_id`.
     let folders = store.list_folders().await;
+    // Startup can release the handler with no folders after a failed listing.
+    // In that case even an inbox arrival would look like an unsupported folder.
+    if folders.is_empty()
+        && (!mail_set_entry_creates.is_empty() || !mail_set_entry_deletes.is_empty())
+    {
+        complete = false;
+    }
     let folder_by_entries: HashMap<&str, &FolderInfo> = folders
         .iter()
         .map(|f| (f.entries_list_id.as_str(), f))
@@ -258,7 +289,10 @@ async fn apply_batch(
     // CREATE on a Mail entity is paired with a MailSetEntry CREATE which
     // the loop above already handled.
     for ev in mail_events {
-        apply_mail_event(store, local_store, backend, ev).await;
+        if let Err(e) = apply_mail_event(store, local_store, backend, ev).await {
+            warn!("Event bus: load_mail({}) failed: {e}", ev.instance_id);
+            complete = false;
+        }
     }
 
     // 4) Safety net: for every folder we couldn't precisely apply (decode
@@ -272,21 +306,25 @@ async fn apply_batch(
             "Event bus: fallback full sync for {} (batch {})",
             folder.imap_path, batch.batch_id
         );
-        if let Err(e) = sync_folder(store, local_store, backend, folder).await {
-            warn!(
-                "Event bus fallback sync failed for {}: {}",
-                folder.imap_path, e
-            );
+        match sync_folder(store, local_store, backend, folder).await {
+            Ok(full) => complete &= full,
+            Err(e) => {
+                warn!(
+                    "Event bus fallback sync failed for {}: {}",
+                    folder.imap_path, e
+                );
+                complete = false;
+            }
         }
     }
-    new_mail
+    (new_mail, complete)
 }
 
 async fn refresh_folder_list(
     store: &MailStore,
     local_store: &LocalStore,
     backend: &dyn MailBackend,
-) {
+) -> bool {
     match backend.folders_for_sync().await {
         Ok(listing) => {
             let mut folders = listing.items;
@@ -300,7 +338,7 @@ async fn refresh_folder_list(
                         .filter(|f| !known.contains(&f.id)),
                 );
                 crate::sync::publish_folder_list(store, local_store, folders).await;
-                return;
+                return false;
             }
             crate::sync::publish_folder_list(store, local_store, folders).await;
             let removed = store.prune_unknown_folders(&known).await;
@@ -317,8 +355,12 @@ async fn refresh_folder_list(
                     Err(e) => warn!("Failed to delete folder cache {}: {}", fid, e),
                 }
             }
+            true
         }
-        Err(e) => warn!("MailSet event: folder list refresh failed: {e}"),
+        Err(e) => {
+            warn!("MailSet event: folder list refresh failed: {e}");
+            false
+        }
     }
 }
 
@@ -539,7 +581,7 @@ async fn apply_mail_event(
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     ev: &EntityUpdateEvent,
-) {
+) -> Result<(), String> {
     match ev.operation {
         Operation::Delete => {
             if let Err(e) = local_store.delete_mail(&ev.instance_id) {
@@ -552,8 +594,7 @@ async fn apply_mail_event(
             // in `event.instance`, no REST round-trip needed. Fall back to
             // `load_mail` if the payload is absent or its session key is in a
             // transient unresolvable state (e.g. post-reply attachment keys).
-            let mail = resolve_mail(backend, ev).await;
-            match mail {
+            match resolve_mail(backend, ev).await? {
                 Some(mail) => {
                     store.refresh_mail_in_place(&mail).await;
                     let mail_json = serde_json::to_string(&mail).unwrap_or_default();
@@ -569,8 +610,7 @@ async fn apply_mail_event(
                     }
                 }
                 None => {
-                    // Disappeared / unresolvable — treat like a delete to
-                    // keep the cache consistent.
+                    // Only a confirmed 404 means the mail disappeared.
                     let _ = local_store.delete_mail(&ev.instance_id);
                     store.remove_mail_everywhere(&ev.instance_id).await;
                 }
@@ -578,6 +618,7 @@ async fn apply_mail_event(
         }
         Operation::Create | Operation::Other(_) => {}
     }
+    Ok(())
 }
 
 /// Pre-decrypt every Mail CREATE event in a batch into a `(eid -> Mail + details)`
@@ -630,7 +671,7 @@ async fn predecrypt_mail_creates(
 async fn resolve_mail(
     backend: &dyn MailBackend,
     ev: &EntityUpdateEvent,
-) -> Option<tutasdk::entities::generated::tutanota::Mail> {
+) -> Result<Option<tutasdk::entities::generated::tutanota::Mail>, String> {
     if let Some(json) = ev.instance.as_deref() {
         match backend.decrypt_inline_mail(json).await {
             Ok(Some(mail)) => {
@@ -638,7 +679,7 @@ async fn resolve_mail(
                     "Event bus: decrypted Mail {} inline (no REST)",
                     ev.instance_id
                 );
-                return Some(mail);
+                return Ok(Some(mail));
             }
             Ok(None) => {
                 debug!(
@@ -654,16 +695,9 @@ async fn resolve_mail(
             }
         }
     }
-    match backend
+    backend
         .load_mail(&ev.instance_list_id, &ev.instance_id)
         .await
-    {
-        Ok(opt) => opt,
-        Err(e) => {
-            warn!("Event bus: load_mail({}) failed: {e}", ev.instance_id);
-            None
-        }
-    }
 }
 
 /// Allocate a fresh UID in `target_folder`, stamp it on `stored`, then
@@ -714,7 +748,13 @@ async fn assign_uid_and_upsert(
 mod tests {
     use super::*;
 
-    fn ev(app: &str, type_id: i64, list: &str, elem: &str, op: Operation) -> EntityUpdateEvent {
+    pub(super) fn ev(
+        app: &str,
+        type_id: i64,
+        list: &str,
+        elem: &str,
+        op: Operation,
+    ) -> EntityUpdateEvent {
         EntityUpdateEvent {
             application: app.to_string(),
             type_id,
@@ -978,6 +1018,7 @@ mod startup_tests {
         listed: Option<Vec<Mail>>,
         archive: Option<Vec<Mail>>,
         broken_folder: bool,
+        mail_not_found: bool,
         inbox_reads: Arc<std::sync::atomic::AtomicUsize>,
         /// How many times a body was asked for.
         details_asked: std::sync::atomic::AtomicUsize,
@@ -997,7 +1038,11 @@ mod startup_tests {
             self.listed.clone().ok_or_else(|| "offline".into())
         }
         async fn load_mail(&self, _l: &str, _e: &str) -> Result<Option<Mail>, String> {
-            Err("offline".into())
+            if self.mail_not_found {
+                Ok(None)
+            } else {
+                Err("offline".into())
+            }
         }
         async fn decrypt_inline_mail(&self, _j: &str) -> Result<Option<Mail>, String> {
             Err("offline".into())
@@ -1140,6 +1185,123 @@ mod startup_tests {
             .await
             .iter()
             .any(|m| m.mail._id.as_ref().unwrap().element_id.0 == element_id)
+    }
+
+    fn batch(group: &str, id: &str, updates: Vec<EntityUpdateEvent>) -> EventBusMessage {
+        EventBusMessage::EntityUpdate(EntityUpdateBatch {
+            group_id: group.into(),
+            batch_id: id.into(),
+            updates,
+        })
+    }
+
+    #[tokio::test]
+    async fn failed_update_keeps_cached_mail_until_confirmed_missing() {
+        let dir = std::env::temp_dir().join(format!("tb_update_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls = LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap();
+        let store = MailStore::new();
+        let mut backend = OfflineBackend {
+            listed: Some(vec![mail("cached", 1)]),
+            ..Default::default()
+        };
+        sync_folder(&store, &ls, &backend, &folder()).await.unwrap();
+        let update = || {
+            batch(
+                "group",
+                "first",
+                vec![tests::ev(
+                    TUTANOTA_APP,
+                    MAIL_TYPE_ID,
+                    "list1",
+                    "cached",
+                    Operation::Update,
+                )],
+            )
+        };
+        let ids = Mutex::new(HashMap::new());
+        let mut pending = HashMap::new();
+        ls.set_meta(crate::store::FULL_METADATA_MARKER, "2")
+            .unwrap();
+        process(&store, &ls, &backend, &ids, &mut pending, update()).await;
+        assert!(in_memory(&store, "cached").await);
+        assert_eq!(ls.load_folder_metadata(FOLDER).unwrap().len(), 1);
+        assert!(ls.load_event_bus_state().unwrap().is_empty());
+        assert!(ls.get_meta(crate::store::FULL_METADATA_MARKER).is_none());
+
+        backend.mail_not_found = true;
+        process(&store, &ls, &backend, &ids, &mut pending, update()).await;
+        assert!(!in_memory(&store, "cached").await);
+        assert!(ls.load_folder_metadata(FOLDER).unwrap().is_empty());
+        assert_eq!(ls.load_event_bus_state().unwrap()["group"], "first");
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_fallback_holds_only_its_group_cursor_until_replay() {
+        let dir = std::env::temp_dir().join(format!("tb_replay_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls = LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap();
+        let store = MailStore::new();
+        ls.set_event_bus_batch_id("group", "b0").unwrap();
+        let ids = Mutex::new(ls.load_event_bus_state().unwrap());
+        let mut pending = HashMap::new();
+        let mut backend = OfflineBackend::default();
+        // A valid MailSetEntry without an inline payload needs a folder sync.
+        let arrival = || {
+            batch(
+                "group",
+                "b1",
+                vec![tests::ev(
+                    TUTANOTA_APP,
+                    MAIL_SET_ENTRY_TYPE_ID,
+                    "entries",
+                    "V7ifKQAAAAAAAAAAAQ",
+                    Operation::Create,
+                )],
+            )
+        };
+        // The folder list was unavailable at startup. A later MailSet event
+        // can still populate it while the cursor is held.
+        process(&store, &ls, &backend, &ids, &mut pending, arrival()).await;
+        assert_eq!(ids.lock().unwrap()["group"], "b0");
+        let refresh = || {
+            let event = tests::ev(
+                TUTANOTA_APP,
+                MAIL_SET_TYPE_ID,
+                "folders",
+                FOLDER,
+                Operation::Update,
+            );
+            batch("group", "b2", vec![event])
+        };
+        process(&store, &ls, &backend, &ids, &mut pending, refresh()).await;
+        assert_eq!(store.list_folders().await.len(), 1);
+        let other = batch("other", "b2", vec![]);
+        process(&store, &ls, &backend, &ids, &mut pending, other).await;
+        let disk = ls.load_event_bus_state().unwrap();
+        assert_eq!(disk["group"], "b0");
+        assert_eq!(disk["other"], "b2");
+        assert_eq!(*ids.lock().unwrap(), disk);
+
+        // A failed refresh and a partial one both leave b1 pending.
+        process(&store, &ls, &backend, &ids, &mut pending, arrival()).await;
+        assert_eq!(ls.load_event_bus_state().unwrap(), disk);
+        let mut invalid = mail("bad", 1);
+        invalid._id = None;
+        backend.listed = Some(vec![invalid]);
+        process(&store, &ls, &backend, &ids, &mut pending, arrival()).await;
+        assert_eq!(ls.load_event_bus_state().unwrap(), disk);
+
+        backend.listed = Some(vec![mail("-----------0", 1)]);
+        process(&store, &ls, &backend, &ids, &mut pending, arrival()).await;
+        assert!(in_memory(&store, "-----------0").await);
+        assert_eq!(ids.lock().unwrap()["group"], "b1");
+        process(&store, &ls, &backend, &ids, &mut pending, refresh()).await;
+        assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b2");
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A mail deleted while the bridge was off: its catch-up event lands after
@@ -1509,7 +1671,7 @@ mod startup_tests {
         store.set_folder(&old.id, vec![]).await;
         ls.upsert_mail_metadata(&mail_to_metadata(&mail("unknown", 1), &old.id, 1))
             .unwrap();
-        refresh_folder_list(&store, &ls, &backend()).await;
+        assert!(!refresh_folder_list(&store, &ls, &backend()).await);
         assert!(store.folder_by_imap_path("Old").await.is_some());
         assert!(store.folder_by_imap_path("INBOX").await.is_some());
         assert!(ls.has_eml("unknown"));

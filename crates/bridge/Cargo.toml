@@ -68,6 +68,7 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 libc = "0.2"
 
 [dev-dependencies]
+tokio = { version = "1.43", features = ["test-util"] }
 tutabridge-tuta = { path = "../tuta", features = ["testing"] }
 tuta-sdk = { path = "../../sdk/generated/tuta-sdk/rust/sdk", features = ["net", "logging", "testing"] }
 rpassword = "7"
