@@ -14,8 +14,8 @@
 //! `sync_folder` only runs as a safety-net fallback (decode failure,
 //! unknown folder, `load_mail` error).
 //!
-//! Hold a group's cursor while retrying failed reads. If recovery fails,
-//! request a full sync on restart before advancing past the gap.
+//! Hold a group's cursor while retrying failed reads. After several hours,
+//! schedule a full sync on restart and keep retrying without holding the cursor.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -46,11 +46,11 @@ const MAIL_SET_ENTRY_TYPE_ID: i64 = 1450;
 /// renamed / deleted by mutating MailSet entries).
 const MAIL_SET_TYPE_ID: i64 = 429;
 
-const RETRY_DELAYS: [Duration; 3] = [
-    Duration::from_secs(5),
-    Duration::from_secs(30),
-    Duration::from_secs(120),
-];
+const FIRST_RETRY: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
+// Eight doubling delays (5s through 640s), then eleven at 15 min: just over 3h.
+const MAX_RETRIES: usize = 19;
+const BACKGROUND_RETRY: Duration = Duration::from_secs(30 * 60);
 
 // Keep only the reads we need. Reapplying old inline events could undo a
 // newer move, deletion or flag change that arrived during backoff.
@@ -74,7 +74,33 @@ impl PendingReplay {
             through,
             repairs,
             attempts: 0,
-            retry_at: Instant::now() + RETRY_DELAYS[0],
+            retry_at: Instant::now() + FIRST_RETRY,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Recovery {
+    pending: HashMap<String, PendingReplay>,
+    // Once the cursor is released these are just current-state reads. Coalesce
+    // them across the account without delaying work already scheduled.
+    background: Repairs,
+    background_at: Option<Instant>,
+}
+
+impl Recovery {
+    fn defer(&mut self, repairs: Repairs) {
+        self.background.refresh_list |= repairs.refresh_list;
+        self.background.folders.extend(repairs.folders);
+        self.background.mails.extend(repairs.mails);
+        self.background_at
+            .get_or_insert_with(|| Instant::now() + BACKGROUND_RETRY);
+    }
+
+    async fn wait_for_background(&self) {
+        match self.background_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
         }
     }
 }
@@ -114,20 +140,29 @@ pub async fn run_event_handler(
         }
         _ = startup_done.wait_for(|done| *done) => {}
     }
-    let mut pending_replays = HashMap::new();
+    let mut recovery = Recovery::default();
     loop {
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
-            group = next_retry(&pending_replays) => {
+            group = next_retry(&recovery.pending) => {
                 retry_group(
-                    &store, &local_store, &*backend, &last_batch_ids, &mut pending_replays, &group,
+                    &store, &local_store, &*backend, &last_batch_ids, &mut recovery, &group,
                 ).await;
+            }
+            _ = recovery.wait_for_background() => {
+                recovery.background.retry(&store, &local_store, &*backend).await;
+                if recovery.background.is_empty() {
+                    info!("Background event recovery complete");
+                    recovery.background_at = None;
+                } else {
+                    recovery.background_at = Some(Instant::now() + BACKGROUND_RETRY);
+                }
             }
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
                 let new_mail = process(
-                    &store, &local_store, &*backend, &last_batch_ids, &mut pending_replays, msg,
+                    &store, &local_store, &*backend, &last_batch_ids, &mut recovery, msg,
                 ).await;
                 if let Some(activity) = &activity {
                     for folder in new_mail {
@@ -145,7 +180,7 @@ async fn process(
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     last_batch_ids: &Mutex<HashMap<String, String>>,
-    pending_replays: &mut HashMap<String, PendingReplay>,
+    recovery: &mut Recovery,
     msg: EventBusMessage,
 ) -> Vec<String> {
     let batch = match msg {
@@ -161,6 +196,7 @@ async fn process(
 
     // A reconnect can have queued duplicates before a local repair finished.
     // Tuta batch IDs are fixed-width, sortable base64ext GeneratedIds.
+    let pending_replays = &mut recovery.pending;
     let mut pending = pending_replays.get_mut(&batch.group_id);
     let has_cursor = {
         let ids = crate::util::lock_recover(last_batch_ids);
@@ -176,7 +212,18 @@ async fn process(
     // batch can still update the store while the group's cursor is held.
     let mut repairs = Repairs::default();
     let work = pending.as_mut().map_or(&mut repairs, |p| &mut p.repairs);
-    let new_mail = apply_batch(store, local_store, backend, &batch, work).await;
+    let new_mail = apply_batch(
+        store,
+        local_store,
+        backend,
+        &batch,
+        work,
+        &mut recovery.background,
+    )
+    .await;
+    if recovery.background.is_empty() {
+        recovery.background_at = None;
+    }
     if work.is_empty() {
         advance_cursor(
             local_store,
@@ -196,7 +243,7 @@ async fn process(
         }
         warn!(
             "Incomplete event batch {} for group {}, retrying reads in {:?}",
-            batch.batch_id, batch.group_id, RETRY_DELAYS[0]
+            batch.batch_id, batch.group_id, FIRST_RETRY
         );
         pending_replays.insert(batch.group_id, PendingReplay::new(batch.batch_id, repairs));
     }
@@ -208,30 +255,33 @@ async fn retry_group(
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     last_batch_ids: &Mutex<HashMap<String, String>>,
-    pending: &mut HashMap<String, PendingReplay>,
+    recovery: &mut Recovery,
     group: &str,
 ) {
-    let replay = pending
+    let replay = recovery
+        .pending
         .get_mut(group)
         .expect("retry selected from pending groups");
-    if !replay.repairs.is_empty() && replay.attempts < RETRY_DELAYS.len() {
+    if !replay.repairs.is_empty() && replay.attempts < MAX_RETRIES {
         replay.attempts += 1;
         replay.repairs.retry(store, local_store, backend).await;
     }
     if !replay.repairs.is_empty() {
-        if let Some(delay) = RETRY_DELAYS.get(replay.attempts) {
+        if replay.attempts < MAX_RETRIES {
+            let delay = (FIRST_RETRY * (1 << replay.attempts)).min(MAX_RETRY_DELAY);
             warn!("Event recovery still incomplete for group {group}, retrying in {delay:?}");
-            replay.retry_at = Instant::now() + *delay;
+            replay.retry_at = Instant::now() + delay;
             return;
         }
         // Never skip an unresolved batch without a durable recovery path.
         if let Err(e) = local_store.begin_full_sync() {
             warn!("Could not schedule full sync for group {group}, retaining cursor: {e}");
-            replay.retry_at = Instant::now() + RETRY_DELAYS[RETRY_DELAYS.len() - 1];
+            replay.retry_at = Instant::now() + MAX_RETRY_DELAY;
             return;
         }
         warn!(
-            "Event recovery failed after {} retries for group {group}. Full sync scheduled on next start. Advancing through batch {}",
+            "Group {group} still incomplete after {} retries. Advancing through batch {}. \
+             Retrying remaining reads every {BACKGROUND_RETRY:?}. Full sync scheduled on restart.",
             replay.attempts, replay.through
         );
     } else if replay.attempts > 0 {
@@ -241,10 +291,14 @@ async fn retry_group(
         );
     }
     let through = replay.through.clone();
+    if !replay.repairs.is_empty() {
+        let remaining = std::mem::take(&mut replay.repairs);
+        recovery.defer(remaining);
+    }
     advance_cursor(
         local_store,
         last_batch_ids,
-        pending,
+        &mut recovery.pending,
         group.to_owned(),
         through,
     );
@@ -336,6 +390,7 @@ async fn apply_batch(
     backend: &dyn MailBackend,
     batch: &EntityUpdateBatch,
     repairs: &mut Repairs,
+    background: &mut Repairs,
 ) -> Vec<String> {
     let Bucketed {
         mail_set_entry_creates,
@@ -345,11 +400,16 @@ async fn apply_batch(
         folder_list_dirty,
     } = bucket_updates(&batch.updates);
 
-    // A MailSet event means the user added / renamed / deleted a folder in
-    // the webmail. Refresh the list first so a brand-new folder is known
-    // before we try to apply MailSetEntry events that reference it.
+    // Keep an already deferred read on its slow schedule. A different failure
+    // in the same group still gets its own normal retries.
+    let listing = if background.refresh_list {
+        &mut *background
+    } else {
+        &mut *repairs
+    };
+    // Refresh the list before applying entries that reference a new folder.
     if folder_list_dirty {
-        repairs.refresh_list = !refresh_folder_list(store, local_store, backend).await;
+        listing.refresh_list = !refresh_folder_list(store, local_store, backend).await;
     }
 
     // Snapshot the folder list once; the delta path matches events to
@@ -360,7 +420,7 @@ async fn apply_batch(
     if folders.is_empty()
         && (!mail_set_entry_creates.is_empty() || !mail_set_entry_deletes.is_empty())
     {
-        repairs.refresh_list = true;
+        listing.refresh_list = true;
     }
     let folder_by_entries: HashMap<&str, &FolderInfo> = folders
         .iter()
@@ -402,8 +462,8 @@ async fn apply_batch(
     // with the CREATEs (a MOVE = DELETE source + CREATE target in the same
     // batch); a lone DELETE means a trash / hard-delete.
     for ev in &mail_set_entry_deletes {
-        if repairs.refresh_list && !folder_by_entries.contains_key(ev.instance_list_id.as_str()) {
-            repairs.folders.insert(ev.instance_list_id.clone());
+        if listing.refresh_list && !folder_by_entries.contains_key(ev.instance_list_id.as_str()) {
+            listing.folders.insert(ev.instance_list_id.clone());
         }
         apply_mail_set_entry_delete(store, local_store, &folder_by_entries, ev).await;
     }
@@ -414,13 +474,14 @@ async fn apply_batch(
     for ev in mail_events {
         if let Err(e) = apply_mail_event(store, local_store, backend, ev).await {
             warn!("Event bus: load_mail({}) failed: {e}", ev.instance_id);
-            repairs
-                .mails
-                .insert((ev.instance_list_id.clone(), ev.instance_id.clone()));
-        } else if !repairs.mails.is_empty() {
-            repairs
-                .mails
-                .remove(&(ev.instance_list_id.clone(), ev.instance_id.clone()));
+            let key = (ev.instance_list_id.clone(), ev.instance_id.clone());
+            if !background.mails.contains(&key) {
+                repairs.mails.insert(key);
+            }
+        } else if !repairs.mails.is_empty() || !background.mails.is_empty() {
+            let key = (ev.instance_list_id.clone(), ev.instance_id.clone());
+            repairs.mails.remove(&key);
+            background.mails.remove(&key);
         }
     }
 
@@ -431,6 +492,8 @@ async fn apply_batch(
         let Some(folder) = folder_by_entries.get(entries_list_id.as_str()).copied() else {
             if repairs.refresh_list {
                 repairs.folders.insert(entries_list_id);
+            } else if background.refresh_list {
+                background.folders.insert(entries_list_id);
             }
             continue;
         };
@@ -439,6 +502,7 @@ async fn apply_batch(
             folder.imap_path, batch.batch_id
         );
         if !repairs.folders.contains(&entries_list_id)
+            && !background.folders.contains(&entries_list_id)
             && !refresh_folder(store, local_store, backend, folder).await
         {
             repairs.folders.insert(entries_list_id);
@@ -1466,6 +1530,7 @@ mod startup_tests {
             assert!(ls.get_meta(FULL_METADATA_MARKER).is_some());
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        let last_retry = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_secs(1)).await;
         let recovered = partial_reads <= delays.len();
         assert_eq!(in_memory(&store, "-----------0").await, recovered);
@@ -1483,6 +1548,21 @@ mod startup_tests {
         );
         assert_eq!(ids.lock().unwrap()["group"], "b2");
         tx.send(batch("group", "b3", vec![])).await.unwrap();
+        if !recovered {
+            // The first slow retry fails. The second restores the mail with
+            // no reconnect, restart or new batch, then the timer stops.
+            let reads = 1 + delays.len();
+            for (minutes, before, after) in [(30, 0, 1), (60, 1, 2), (90, 2, 2)] {
+                let due = last_retry + Duration::from_secs(minutes * 60);
+                tokio::time::sleep_until(due - Duration::from_secs(1)).await;
+                assert_eq!(backend.inbox_reads.load(Ordering::Relaxed), reads + before);
+                assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b3");
+                assert_eq!(ids.lock().unwrap()["group"], "b3");
+                tokio::time::sleep_until(due + Duration::from_secs(1)).await;
+                assert_eq!(in_memory(&store, "-----------0").await, minutes >= 60);
+                assert_eq!(backend.inbox_reads.load(Ordering::Relaxed), reads + after);
+            }
+        }
         drop(tx);
         handler.await.unwrap();
         assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b3");
@@ -1496,8 +1576,65 @@ mod startup_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn poisoned_batch_schedules_full_sync_and_releases_cursor() {
-        check_folder_retries(usize::MAX, &[5, 30, 120]).await;
+    async fn several_minutes_offline_do_not_trigger_a_full_sync() {
+        check_folder_retries(6, &[5, 10, 20, 40, 80, 160]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poisoned_batch_releases_cursor_and_keeps_retrying() {
+        let mut delays = vec![5, 10, 20, 40, 80, 160, 320, 640];
+        delays.extend([900; 11]);
+        check_folder_retries(delays.len() + 2, &delays).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_reads_do_not_hold_the_cursor_or_delay_a_new_failure() {
+        let (dir, ls) = retry_store();
+        let store = MailStore::new();
+        store.set_folder_list(vec![folder()]).await;
+        ls.set_event_bus_batch_id("group", "b0").unwrap();
+        let ids = Mutex::new(ls.load_event_bus_state().unwrap());
+        let mut backend = OfflineBackend::default();
+        let mut recovery = Recovery::default();
+        recovery.defer(Repairs {
+            folders: HashSet::from(["entries".into()]),
+            ..Default::default()
+        });
+        let due = recovery.background_at;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        recovery.defer(Repairs {
+            mails: HashSet::from([("list1".into(), "old".into())]),
+            ..Default::default()
+        });
+        let update = |batch_id, id, op| {
+            let event = tests::ev(TUTANOTA_APP, MAIL_TYPE_ID, "list1", id, op);
+            batch("group", batch_id, vec![event])
+        };
+        process(&store, &ls, &backend, &ids, &mut recovery, arrival()).await;
+        let old = update("b2", "old", Operation::Update);
+        process(&store, &ls, &backend, &ids, &mut recovery, old).await;
+        assert_eq!(backend.inbox_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(ids.lock().unwrap()["group"], "b2");
+
+        let new = update("b3", "new", Operation::Update);
+        process(&store, &ls, &backend, &ids, &mut recovery, new).await;
+        assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b2");
+        assert_eq!(
+            recovery.pending["group"].retry_at,
+            tokio::time::Instant::now() + FIRST_RETRY
+        );
+        backend.mail_not_found = true;
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
+        assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b3");
+        assert_eq!(recovery.background_at, due);
+        assert_eq!(recovery.background.mails.len(), 1);
+        let deleted = update("b4", "old", Operation::Delete);
+        process(&store, &ls, &backend, &ids, &mut recovery, deleted).await;
+        assert!(recovery.background.mails.is_empty());
+        assert!(recovery.background.folders.contains("entries"));
+        assert_eq!(ids.lock().unwrap()["group"], "b4");
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1506,13 +1643,13 @@ mod startup_tests {
         let store = MailStore::new();
         ls.set_event_bus_batch_id("group", "b0").unwrap();
         let ids = Mutex::new(ls.load_event_bus_state().unwrap());
-        let mut pending = HashMap::new();
+        let mut recovery = Recovery::default();
         let mut backend = OfflineBackend {
             empty_folders: true,
             listed: Some(vec![mail("-----------0", 1)]),
             ..Default::default()
         };
-        process(&store, &ls, &backend, &ids, &mut pending, arrival()).await;
+        process(&store, &ls, &backend, &ids, &mut recovery, arrival()).await;
         let event = tests::ev(
             TUTANOTA_APP,
             MAIL_TYPE_ID,
@@ -1521,16 +1658,16 @@ mod startup_tests {
             Operation::Update,
         );
         let update = batch("group", "b2", vec![event]);
-        process(&store, &ls, &backend, &ids, &mut pending, update).await;
-        retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
-        assert!(pending["group"].repairs.refresh_list);
+        process(&store, &ls, &backend, &ids, &mut recovery, update).await;
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
+        assert!(recovery.pending["group"].repairs.refresh_list);
         backend.empty_folders = false;
-        retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
         assert!(in_memory(&store, "-----------0").await);
         assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b0");
         backend.mail_not_found = true;
-        retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
-        assert!(pending.is_empty());
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
+        assert!(recovery.pending.is_empty());
         assert_eq!(ids.lock().unwrap()["group"], "b2");
         assert_eq!(backend.inbox_reads.load(Ordering::Relaxed), 1);
         drop(ls);
@@ -1559,28 +1696,33 @@ mod startup_tests {
         let store = MailStore::new();
         store.set_folder_list(vec![folder()]).await;
         let ids = Mutex::new(ls.load_event_bus_state().unwrap());
-        let mut pending = HashMap::new();
+        let mut recovery = Recovery::default();
         let backend = OfflineBackend {
             partial_reads: usize::MAX,
             ..Default::default()
         };
-        process(&store, &ls, &backend, &ids, &mut pending, arrival()).await;
-        for _ in RETRY_DELAYS {
-            retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
+        process(&store, &ls, &backend, &ids, &mut recovery, arrival()).await;
+        for _ in 0..MAX_RETRIES {
+            retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
         }
         assert_eq!(ids.lock().unwrap()["group"], "b0");
         assert!(ls.get_meta(crate::store::FULL_METADATA_MARKER).is_some());
+        assert!(recovery.background_at.is_none());
         db.execute_batch("DROP TRIGGER reject_sync").unwrap();
-        retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
         assert!(ls.get_meta(crate::store::FULL_METADATA_MARKER).is_none());
+        assert!(recovery.background.folders.contains("entries"));
+        let due = recovery.background_at.unwrap();
         assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b0");
         assert_eq!(ids.lock().unwrap()["group"], "b0");
         db.execute_batch("DROP TRIGGER reject_cursor").unwrap();
-        retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
-        assert!(pending.is_empty());
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
+        assert!(recovery.pending.is_empty());
         assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b1");
         assert_eq!(ids.lock().unwrap()["group"], "b1");
-        assert_eq!(backend.inbox_reads.load(Ordering::Relaxed), 4);
+        assert_eq!(backend.inbox_reads.load(Ordering::Relaxed), 1 + MAX_RETRIES);
+        assert_eq!(recovery.background_at, Some(due));
+        assert!(recovery.background.folders.contains("entries"));
         drop((ls, db));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1608,18 +1750,18 @@ mod startup_tests {
             )
         };
         let ids = Mutex::new(HashMap::new());
-        let mut pending = HashMap::new();
+        let mut recovery = Recovery::default();
         ls.set_meta(crate::store::FULL_METADATA_MARKER, "2")
             .unwrap();
-        process(&store, &ls, &backend, &ids, &mut pending, update()).await;
+        process(&store, &ls, &backend, &ids, &mut recovery, update()).await;
         assert!(in_memory(&store, "cached").await);
         assert_eq!(ls.load_folder_metadata(FOLDER).unwrap().len(), 1);
         assert!(ls.load_event_bus_state().unwrap().is_empty());
         assert!(ls.get_meta(crate::store::FULL_METADATA_MARKER).is_none());
 
         backend.mail_not_found = true;
-        retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
-        assert!(pending.is_empty());
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
+        assert!(recovery.pending.is_empty());
         assert!(!in_memory(&store, "cached").await);
         assert!(ls.load_folder_metadata(FOLDER).unwrap().is_empty());
         assert_eq!(ls.load_event_bus_state().unwrap()["group"], "first");
@@ -1633,11 +1775,11 @@ mod startup_tests {
         let store = MailStore::new();
         ls.set_event_bus_batch_id("group", "b0").unwrap();
         let ids = Mutex::new(ls.load_event_bus_state().unwrap());
-        let mut pending = HashMap::new();
+        let mut recovery = Recovery::default();
         let mut backend = OfflineBackend::default();
         // The folder list was unavailable at startup. A later MailSet event
         // can still populate it while the cursor is held.
-        process(&store, &ls, &backend, &ids, &mut pending, arrival()).await;
+        process(&store, &ls, &backend, &ids, &mut recovery, arrival()).await;
         assert_eq!(ids.lock().unwrap()["group"], "b0");
         let refresh = || {
             let event = tests::ev(
@@ -1649,34 +1791,34 @@ mod startup_tests {
             );
             batch("group", "b2", vec![event])
         };
-        process(&store, &ls, &backend, &ids, &mut pending, refresh()).await;
+        process(&store, &ls, &backend, &ids, &mut recovery, refresh()).await;
         assert_eq!(store.list_folders().await.len(), 1);
         let other = batch("other", "b2", vec![]);
-        process(&store, &ls, &backend, &ids, &mut pending, other).await;
+        process(&store, &ls, &backend, &ids, &mut recovery, other).await;
         let disk = ls.load_event_bus_state().unwrap();
         assert_eq!(disk["group"], "b0");
         assert_eq!(disk["other"], "b2");
         assert_eq!(*ids.lock().unwrap(), disk);
 
         // A duplicate from a reconnect must not bypass or reset the backoff.
-        let deadline = pending["group"].retry_at;
-        process(&store, &ls, &backend, &ids, &mut pending, arrival()).await;
-        assert_eq!(pending["group"].retry_at, deadline);
+        let deadline = recovery.pending["group"].retry_at;
+        process(&store, &ls, &backend, &ids, &mut recovery, arrival()).await;
+        assert_eq!(recovery.pending["group"].retry_at, deadline);
         assert_eq!(backend.inbox_reads.load(Ordering::Relaxed), 0);
 
         // A failed refresh and a partial one both leave b1 pending.
-        retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
         assert_eq!(ls.load_event_bus_state().unwrap(), disk);
         let mut invalid = mail("bad", 1);
         invalid._id = None;
         backend.listed = Some(vec![invalid]);
-        retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
         assert_eq!(ls.load_event_bus_state().unwrap(), disk);
 
         backend.listed = Some(vec![mail("-----------0", 1)]);
-        retry_group(&store, &ls, &backend, &ids, &mut pending, "group").await;
+        retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
         assert!(in_memory(&store, "-----------0").await);
-        assert!(pending.is_empty());
+        assert!(recovery.pending.is_empty());
         assert_eq!(ids.lock().unwrap()["group"], "b2");
         assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b2");
         drop(ls);
