@@ -58,9 +58,7 @@ pub enum SearchKey {
     Or(Box<SearchKey>, Box<SearchKey>),
     Not(Box<SearchKey>),
 
-    // Flag predicates. We only ever expose `\Seen` and `\Deleted` over FETCH,
-    // so the others resolve to a fixed answer to stay consistent with what a
-    // client sees in FLAGS (e.g. nothing is ever `\Answered`).
+    // Flag predicates match the FLAGS a client sees over FETCH.
     Seen,
     Unseen,
     Answered,
@@ -126,6 +124,7 @@ pub struct MsgView<'a> {
     pub sent_ms: u64,
     pub unread: bool,
     pub deleted: bool,
+    pub draft: bool,
     pub size: u64,
 }
 
@@ -214,8 +213,8 @@ pub fn matches(key: &SearchKey, m: &MsgView, ctx: &SearchContext) -> bool {
         SearchKey::Unanswered => true,
         SearchKey::Flagged => false,
         SearchKey::Unflagged => true,
-        SearchKey::Draft => false,
-        SearchKey::Undraft => true,
+        SearchKey::Draft => m.draft,
+        SearchKey::Undraft => !m.draft,
         SearchKey::Deleted => m.deleted,
         SearchKey::Undeleted => !m.deleted,
         SearchKey::Recent => false,
@@ -569,6 +568,7 @@ mod tests {
             sent_ms: (day(2022, 9, 22) as u64) * 86_400_000 + 3_600_000,
             unread: true,
             deleted: false,
+            draft: false,
             size: 5000,
         }
     }
