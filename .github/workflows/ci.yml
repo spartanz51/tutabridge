@@ -62,7 +62,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '^22.18.0'
 
       # The GUI crate's build script (tauri-build) needs the frontend bundle
       # at ui/dist, so the frontend has to be built before any cargo step
@@ -248,7 +248,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '^22.18.0'
 
       - name: Build frontend
         working-directory: ui
