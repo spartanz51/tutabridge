@@ -198,6 +198,11 @@ impl ImapSession {
         vec![format!("{} OK AUTHENTICATE completed\r\n", tag)]
     }
 
+    /// Wait until the mailbox can be shown (see [`MailStore::loaded`]).
+    pub(super) async fn mailbox_loaded(&self) {
+        self.store.loaded().await;
+    }
+
     /// The `UIDVALIDITY` this session announces, for replies built outside it.
     pub(super) fn uid_validity(&self) -> u32 {
         self.store.uid_validity()
