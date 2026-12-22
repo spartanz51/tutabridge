@@ -179,6 +179,12 @@ closing the window exits normally instead of leaving an inaccessible app.
 Keep TutaBridge running while you use your mail client. It is the local server
 the client talks to.
 
+**Deleting mail.** Thunderbird can hide a message after Shift+Delete and
+leave it marked for deletion on the bridge. The mark survives reconnects and
+restarts. To apply all pending deletions in a folder, compact that folder in
+Thunderbird. TutaBridge moves expunged mail to Trash. Expunging from Trash or
+Spam deletes it permanently.
+
 **mbsync (Maildir)** defaults to STARTTLS, which causes an `unexpected EOF`
 when connecting to TutaBridge. In your `IMAPAccount`, use `Port 1143` and
 `TLSType IMAPS` (`SSLType IMAPS` on mbsync 1.4) for TLS from the start.

@@ -45,8 +45,18 @@ pub struct StoredMail {
 #[derive(Default)]
 struct FolderState {
     mails: Vec<StoredMail>,
+    /// Loaded on first SELECT. Connections selecting this folder share marks.
+    deletions: Option<Arc<ImapDeletions>>,
     /// Never lowered: deleting the highest-UID mail leaves it where it was.
     uid_next: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct ImapDeletions {
+    pub(crate) uids: Mutex<HashSet<u32>>,
+    // Serialize a purge with STORE and MOVE in this mailbox. Fetches and
+    // the event bus never wait for the remote operation.
+    pub(crate) writer: tokio::sync::Mutex<()>,
 }
 
 impl FolderState {
@@ -172,6 +182,37 @@ impl MailStore {
             .get(folder_id)
             .map(|f| f.mails.len())
             .unwrap_or(0)
+    }
+
+    pub(crate) async fn imap_deletions(
+        &self,
+        folder_id: &str,
+        local: Option<&LocalStore>,
+    ) -> Result<Arc<ImapDeletions>, crate::store::StoreError> {
+        if let Some(flags) = self
+            .folders
+            .read()
+            .await
+            .get(folder_id)
+            .and_then(|f| f.deletions.clone())
+        {
+            return Ok(flags);
+        }
+        // Read the cache without locking every folder. A concurrent SELECT
+        // may have installed the shared marks while we were reading.
+        let uids = local
+            .map(|db| db.deleted_uids(folder_id))
+            .transpose()?
+            .unwrap_or_default();
+        let mut folders = self.folders.write().await;
+        let folder = folders.entry(folder_id.to_owned()).or_default();
+        let flags = folder.deletions.get_or_insert_with(|| {
+            Arc::new(ImapDeletions {
+                uids: Mutex::new(uids),
+                ..Default::default()
+            })
+        });
+        Ok(flags.clone())
     }
 
     pub async fn get_folder(&self, folder_id: &str) -> Vec<StoredMail> {

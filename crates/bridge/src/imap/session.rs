@@ -12,8 +12,9 @@ use crate::mail::rfc2822::{
     format_rfc2822_date, reply_to_addresses,
 };
 use crate::store::LocalStore;
-use crate::sync::MailStore;
+use crate::sync::{ImapDeletions, MailStore};
 use crate::tuta::{FolderInfo, MailBackend};
+use crate::util::lock_recover;
 use tutabridge_tuta::folder_system::MailSetKind;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,17 +34,16 @@ struct CachedMail {
     /// the mailbox in memory by the number of clients.
     body_loaded: bool,
     uid: u32,
-    deleted: bool,
 }
 
 pub struct ImapSession {
     store: Arc<MailStore>,
     backend: Arc<dyn MailBackend>,
-    /// The on-disk store, used for full-text body search. `None` in unit tests
-    /// (body terms then simply don't match).
+    /// Full-text body search and persistent deletion marks. Optional in tests.
     local_store: Option<Arc<LocalStore>>,
     state: State,
     selected_folder: Option<FolderInfo>,
+    deletions: Arc<ImapDeletions>,
     /// Selected with EXAMINE: CLOSE then removes nothing (RFC 3501 6.4.2).
     examined: bool,
     mails: Vec<CachedMail>,
@@ -81,6 +81,7 @@ impl ImapSession {
             local_store,
             state: State::NotAuthenticated,
             selected_folder: None,
+            deletions: Arc::default(),
             examined: false,
             mails: Vec::new(),
             locally_expunged: Default::default(),
@@ -238,17 +239,7 @@ impl ImapSession {
 
         // Apply the new view, then notify. RFC 3501: EXPUNGEs go in
         // descending seqno order so subsequent values are not shifted.
-        // Mails still here keep their \Deleted mark until EXPUNGE.
-        let deleted: std::collections::HashSet<u32> = self
-            .mails
-            .iter()
-            .filter(|m| m.deleted)
-            .map(|m| m.uid)
-            .collect();
         self.replace_mails(new_list);
-        for m in &mut self.mails {
-            m.deleted = deleted.contains(&m.uid);
-        }
 
         let mut responses = Vec::with_capacity(expunges.len() + 1);
         for s in expunges.into_iter().rev() {
@@ -388,7 +379,7 @@ impl ImapSession {
             return (String::new(), SentCopy::Found(uid));
         }
         // A recent STORE may not have reached the event bus yet. Keep the
-        // session's \Seen flags as well as the \Deleted flags check_new_mail keeps.
+        // session's \Seen flags. Deletion marks already belong to the folder.
         let unread: std::collections::HashMap<_, _> =
             self.mails.iter().map(|m| (m.uid, m.mail.unread)).collect();
         let updates = self.check_new_mail().await.concat();
@@ -524,6 +515,18 @@ impl ImapSession {
             }
         };
         let folder_id = folder.id.clone();
+        self.deletions = match self
+            .store
+            .imap_deletions(&folder_id, self.local_store.as_deref())
+            .await
+        {
+            Ok(flags) => flags,
+            Err(e) => {
+                log::warn!("Failed to load IMAP deletion marks: {e}");
+                self.leave_mailbox();
+                return vec![format!("{tag} NO Cannot load mailbox flags\r\n")];
+            }
+        };
         self.report_folder(Some(folder.imap_path.clone()));
         self.selected_folder = Some(folder);
         self.locally_expunged.clear();
@@ -554,9 +557,6 @@ impl ImapSession {
                     format!("* {} EXISTS\r\n", count),
                     "* 0 RECENT\r\n".to_string(),
                     "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)\r\n".to_string(),
-                    // \Deleted lasts until EXPUNGE in this session only, but
-                    // clients drop flags missing here, so EXPUNGE would find
-                    // nothing marked.
                     permanent_flags,
                     format!(
                         "* OK [UIDVALIDITY {}] UIDs valid\r\n",
@@ -731,7 +731,9 @@ impl ImapSession {
 
             let cached = &self.mails[idx];
             let seq = idx + 1;
-            let resp = build_fetch_response(seq, cached, &items, uid_mode, body.as_deref());
+            let deleted = lock_recover(&self.deletions.uids).contains(&cached.uid);
+            let resp =
+                build_fetch_response(seq, cached, &items, uid_mode, body.as_deref(), deleted);
             responses.push(resp);
         }
 
@@ -754,6 +756,7 @@ impl ImapSession {
 
         let query = search::parse(args);
         let ctx = self.resolve_body_search(&query);
+        let deleted = lock_recover(&self.deletions.uids).clone();
 
         let ids: Vec<u32> = self
             .mails
@@ -768,7 +771,12 @@ impl ImapSession {
                     ._id
                     .as_ref()
                     .and_then(|id| self.store.bodies().cached(&id.element_id.to_string()));
-                let view = Self::build_search_view(*i, cached, body.as_deref());
+                let view = Self::build_search_view(
+                    *i,
+                    cached,
+                    body.as_deref(),
+                    deleted.contains(&cached.uid),
+                );
                 search::matches(&query, &view, &ctx)
             })
             .map(|(i, cached)| if uid_mode { cached.uid } else { (i + 1) as u32 })
@@ -794,6 +802,7 @@ impl ImapSession {
         idx: usize,
         cached: &'a CachedMail,
         body: Option<&crate::body_cache::BodyEntry>,
+        deleted: bool,
     ) -> MsgView<'a> {
         // A cold body means headers/size come from the placeholder rendering
         // (real headers from metadata, stub body), same as unloaded messages.
@@ -836,7 +845,8 @@ impl ImapSession {
             date_ms: cached.mail.receivedDate.as_millis(),
             sent_ms,
             unread: cached.mail.unread,
-            deleted: cached.deleted,
+            deleted,
+            draft: is_draft(&cached.mail),
             size,
         }
     }
@@ -868,48 +878,123 @@ impl ImapSession {
             return vec![format!("{} NO Mailbox is read-only\r\n", tag)];
         }
 
-        let args_upper = args.to_uppercase();
-        let (seq_set, _) = parse_store_args(args);
-        let indices = self.resolve_sequence_set(&seq_set, uid_mode);
-        let adding = args_upper.contains("+FLAGS");
-        let removing = args_upper.contains("-FLAGS");
-
-        if args_upper.contains("\\SEEN") {
-            for idx in &indices {
-                if *idx < self.mails.len() {
-                    self.mails[*idx].mail.unread = !adding;
-                }
-            }
-
-            let mail_ids: Vec<_> = indices
-                .iter()
-                .filter_map(|&i| self.mails.get(i))
-                .filter_map(|m| m.mail._id.clone())
-                .collect();
-
-            if !mail_ids.is_empty() {
-                let count = mail_ids.len();
-                match self.backend.set_unread_status(mail_ids, !adding).await {
-                    Ok(()) => self.report(ActivityEvent::MarkedRead {
-                        client: self.session_id,
-                        count,
-                        read: adding,
-                    }),
-                    Err(e) => log::warn!("Failed to update read status on server: {}", e),
-                }
-            }
-        }
-
-        if args_upper.contains("\\DELETED") {
-            for idx in &indices {
-                if *idx < self.mails.len() {
-                    self.mails[*idx].deleted = if removing { false } else { true };
-                }
-            }
-        }
-
         let cmd = if uid_mode { "UID STORE" } else { "STORE" };
-        vec![format!("{} OK {} completed\r\n", tag, cmd)]
+        let Some((set, flags)) = parse_store_args(args) else {
+            return vec![format!("{tag} BAD Invalid {cmd} arguments\r\n")];
+        };
+        let indices = self.resolve_sequence_set(set, uid_mode);
+        // Keep a simultaneous CLOSE or UID EXPUNGE from acting on a mark
+        // while it is being cancelled. Other folders remain independent.
+        let deletions = self.deletions.clone();
+        let _writer = if flags.deleted.is_some() {
+            Some(deletions.writer.lock().await)
+        } else {
+            None
+        };
+        if let Err(e) = self.store_flags(&indices, &flags).await {
+            log::warn!("{cmd} failed: {e}");
+            return vec![format!("{tag} NO {cmd} failed\r\n")];
+        }
+
+        let mut responses = Vec::new();
+        if !flags.silent {
+            let deleted = lock_recover(&self.deletions.uids);
+            for i in indices {
+                let m = &self.mails[i];
+                let uid = if uid_mode {
+                    format!("UID {} ", m.uid)
+                } else {
+                    String::new()
+                };
+                let flags = mail_flags(&m.mail, deleted.contains(&m.uid));
+                responses.push(format!("* {} FETCH ({uid}{flags})\r\n", i + 1));
+            }
+        }
+        responses.push(format!("{tag} OK {cmd} completed\r\n"));
+        responses
+    }
+
+    async fn store_flags(&mut self, indices: &[usize], flags: &StoreFlags) -> Result<(), String> {
+        // Fail safe if changing \Seen fails: honour an unmark first and
+        // only add a new deletion mark after the remote operation succeeds.
+        if flags.deleted == Some(false) {
+            self.set_deleted(indices, false)?;
+        }
+        if let Some(seen) = flags.seen {
+            let ids: Vec<_> = indices
+                .iter()
+                .filter_map(|&i| self.mails[i].mail._id.clone())
+                .collect();
+            let count = ids.len();
+            if count > 0 {
+                match self.backend.set_unread_status(ids, !seen).await {
+                    Ok(()) => {
+                        for &i in indices {
+                            self.mails[i].mail.unread = !seen;
+                        }
+                        self.report(ActivityEvent::MarkedRead {
+                            client: self.session_id,
+                            count,
+                            read: seen,
+                        });
+                    }
+                    Err(e) if flags.deleted == Some(true) => return Err(e),
+                    // Clients set \Seen by themselves when a mail is opened, and
+                    // Thunderbird shows an alert on NO. The FETCH reply already
+                    // reports the unchanged flags.
+                    Err(e) => log::warn!("Failed to update read status on server: {e}"),
+                }
+            }
+        }
+        if flags.deleted == Some(true) {
+            self.set_deleted(indices, true)?;
+        }
+        Ok(())
+    }
+
+    fn set_deleted(&self, indices: &[usize], deleted: bool) -> Result<(), String> {
+        let folder = self.selected_folder.as_ref().ok_or("no selected folder")?;
+        let marks = lock_recover(&self.deletions.uids);
+        let mut changes = Vec::new();
+        for &idx in indices {
+            let m = &self.mails[idx];
+            if marks.contains(&m.uid) != deleted {
+                if m.uid == 0 {
+                    return Err("unassigned UID".into());
+                }
+                let id = m.mail._id.as_ref().ok_or("missing mail id")?;
+                changes.push((m.uid, id.element_id.0.as_str()));
+            }
+        }
+        drop(marks);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        if let Some(db) = &self.local_store {
+            db.set_imap_deleted(&folder.id, &changes, deleted)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut marks = lock_recover(&self.deletions.uids);
+        for (uid, _) in changes {
+            if deleted {
+                marks.insert(uid);
+            } else {
+                marks.remove(&uid);
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_removed_marks(&self, indices: &[usize]) {
+        if let Err(e) = self.set_deleted(indices, false) {
+            // Tuta already accepted the removal. Do not send it again from
+            // another selection while waiting for the event to drop the row.
+            log::warn!("Failed to clear removed IMAP deletion marks: {e}");
+            let mut marks = lock_recover(&self.deletions.uids);
+            for &i in indices {
+                marks.remove(&self.mails[i].uid);
+            }
+        }
     }
 
     async fn cmd_uid(&mut self, tag: &str, args: &str) -> Vec<Vec<u8>> {
@@ -1027,13 +1112,31 @@ impl ImapSession {
         &mut self,
         only: Option<&std::collections::HashSet<u32>>,
     ) -> Result<Vec<String>, String> {
-        let goes = |m: &CachedMail| m.deleted && only.is_none_or(|uids| uids.contains(&m.uid));
-        let deleted_ids: Vec<_> = self
-            .mails
+        let _writer = self.deletions.writer.lock().await;
+        // Check the shared marks at purge time. Another session might have
+        // cancelled a deletion, or the mail might already have moved.
+        if lock_recover(&self.deletions.uids).is_empty() {
+            return Ok(Vec::new());
+        }
+        if let (Some(db), Some(folder)) = (&self.local_store, &self.selected_folder) {
+            let current = db.deleted_uids(&folder.id).map_err(|e| e.to_string())?;
+            lock_recover(&self.deletions.uids).retain(|uid| current.contains(uid));
+        }
+        let indices: Vec<_> = {
+            let marks = lock_recover(&self.deletions.uids);
+            self.mails
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    marks.contains(&m.uid) && only.is_none_or(|uids| uids.contains(&m.uid))
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let deleted_ids: Vec<_> = indices
             .iter()
-            .filter(|m| goes(m))
-            .filter_map(|m| m.mail._id.clone())
-            .collect();
+            .map(|&i| self.mails[i].mail._id.clone().ok_or("missing mail id"))
+            .collect::<Result<_, _>>()?;
 
         let deleted_count = deleted_ids.len();
         if !deleted_ids.is_empty() {
@@ -1057,19 +1160,14 @@ impl ImapSession {
                 client: self.session_id,
                 count: deleted_count,
             });
+            self.clear_removed_marks(&indices);
         }
 
         let mut responses = Vec::new();
-        let mut seq = 1u32;
-        let mut i = 0;
-        while i < self.mails.len() {
-            if goes(&self.mails[i]) {
-                responses.push(format!("* {} EXPUNGE\r\n", seq));
-                self.locally_expunged.insert(self.mails.remove(i).uid);
-            } else {
-                seq += 1;
-                i += 1;
-            }
+        for (removed, i) in indices.into_iter().enumerate() {
+            let index = i - removed;
+            responses.push(format!("* {} EXPUNGE\r\n", index + 1));
+            self.locally_expunged.insert(self.mails.remove(index).uid);
         }
         Ok(responses)
     }
@@ -1111,10 +1209,12 @@ impl ImapSession {
             .collect();
 
         let count = mail_ids.len();
+        let _writer = self.deletions.writer.lock().await;
         if let Err(e) = self.backend.move_mails(mail_ids, &target).await {
             log::warn!("{} to {} failed: {}", label, folder_name, e);
             return vec![format!("{} NO {} failed\r\n", tag, label)];
         }
+        self.clear_removed_marks(&indices);
         self.report(ActivityEvent::Moved {
             client: self.session_id,
             count,
@@ -1202,7 +1302,6 @@ impl ImapSession {
                 mail: sm.mail,
                 body_loaded: sm.body_loaded,
                 uid: sm.uid,
-                deleted: false,
             });
         }
     }
@@ -1306,6 +1405,26 @@ fn fetch_items_use_content(items: &str) -> bool {
     u.contains("BODY") || u.contains("RFC822") || u.contains("ENVELOPE")
 }
 
+// Tuta MailState.DRAFT. Thunderbird uses this flag to decide
+// whether to issue UID EXPUNGE for a superseded draft.
+fn is_draft(mail: &Mail) -> bool {
+    mail.state == 0
+}
+
+fn mail_flags(mail: &Mail, deleted: bool) -> String {
+    let mut flags = Vec::new();
+    if !mail.unread {
+        flags.push("\\Seen");
+    }
+    if deleted {
+        flags.push("\\Deleted");
+    }
+    if is_draft(mail) {
+        flags.push("\\Draft");
+    }
+    format!("FLAGS ({})", flags.join(" "))
+}
+
 /// `body` is the message's cached body when available. Items answered from the
 /// rendered message fall back to a placeholder rendering (real headers from
 /// metadata, stub body) when it is not, which is what unloaded messages have
@@ -1316,6 +1435,7 @@ fn build_fetch_response(
     items: &str,
     uid_mode: bool,
     body: Option<&crate::body_cache::BodyEntry>,
+    deleted: bool,
 ) -> Vec<u8> {
     let items_upper = items.to_ascii_uppercase();
     let mut parts = Vec::new();
@@ -1334,14 +1454,7 @@ fn build_fetch_response(
     }
 
     if items_upper.contains("FLAGS") {
-        let mut flags = Vec::new();
-        if !cached.mail.unread {
-            flags.push("\\Seen");
-        }
-        if cached.deleted {
-            flags.push("\\Deleted");
-        }
-        parts.push(format!("FLAGS ({})", flags.join(" ")));
+        parts.push(mail_flags(&cached.mail, deleted));
     }
 
     if items_upper.contains("INTERNALDATE") {
@@ -1649,11 +1762,51 @@ fn parse_fetch_args(args: &str) -> (String, String) {
     (args[..end].to_string(), args[end..].trim().to_string())
 }
 
-fn parse_store_args(args: &str) -> (String, String) {
-    let parts: Vec<&str> = args.splitn(2, ' ').collect();
-    let seq = parts.first().unwrap_or(&"").to_string();
-    let rest = parts.get(1).unwrap_or(&"").to_string();
-    (seq, rest)
+#[derive(Debug, PartialEq)]
+struct StoreFlags {
+    seen: Option<bool>,
+    deleted: Option<bool>,
+    silent: bool,
+}
+
+fn parse_store_args(args: &str) -> Option<(&str, StoreFlags)> {
+    let (set, rest) = args.trim().split_once(' ')?;
+    if !is_sequence_set(set) {
+        return None;
+    }
+    let (item, flags) = rest.trim_start().split_once(' ')?;
+    let item = item.to_ascii_uppercase();
+    let op = item.strip_suffix(".SILENT").unwrap_or(&item);
+    if !matches!(op, "FLAGS" | "+FLAGS" | "-FLAGS") {
+        return None;
+    }
+    let flags = flags.trim();
+    let flags = match flags.strip_prefix('(') {
+        Some(list) => list.strip_suffix(')')?,
+        None => flags,
+    };
+    if flags.contains(['(', ')']) {
+        return None;
+    }
+    // FLAGS replaces the entire set, including flags omitted by the client.
+    let change = |name| {
+        let present = flags
+            .split_ascii_whitespace()
+            .any(|f| f.eq_ignore_ascii_case(name));
+        match op {
+            "FLAGS" => Some(present),
+            "+FLAGS" => present.then_some(true),
+            _ => present.then_some(false),
+        }
+    };
+    Some((
+        set,
+        StoreFlags {
+            seen: change(r"\Seen"),
+            deleted: change(r"\Deleted"),
+            silent: item.ends_with(".SILENT"),
+        },
+    ))
 }
 
 /// The octets of one BODY section, `None` for a section that cannot be
@@ -1906,7 +2059,7 @@ pub(crate) mod tests {
         body: Option<&crate::body_cache::BodyEntry>,
     ) -> String {
         String::from_utf8(super::build_fetch_response(
-            seq, cached, items, uid_mode, body,
+            seq, cached, items, uid_mode, body, false,
         ))
         .expect("text response")
     }
@@ -1980,7 +2133,6 @@ pub(crate) mod tests {
             },
             body_loaded: true,
             uid,
-            deleted: false,
         }
     }
 
@@ -2237,9 +2389,15 @@ pub(crate) mod tests {
 
     #[test]
     fn test_parse_store_args() {
-        let (seq, rest) = parse_store_args("1:3 +FLAGS (\\Seen)");
+        let (seq, flags) = parse_store_args("1:3 +FLAGS (\\Seen)").unwrap();
         assert_eq!(seq, "1:3");
-        assert_eq!(rest, "+FLAGS (\\Seen)");
+        assert_eq!(flags.seen, Some(true));
+        assert_eq!(flags.deleted, None);
+        assert!(!flags.silent);
+        assert_eq!(
+            parse_store_args(r"1 +flags \DeletedX").unwrap().1.deleted,
+            None
+        );
     }
 
     // --- parse_seq_num ---
@@ -2626,7 +2784,8 @@ pub(crate) mod tests {
             (1, usize::MAX, &b"\xc3\xa9z"[..]),
         ] {
             let request = format!("BODY.PEEK[TEXT]<{start}.{count}>");
-            let response = super::build_fetch_response(1, &cached, &request, false, Some(&body));
+            let response =
+                super::build_fetch_response(1, &cached, &request, false, Some(&body), false);
             let mut expected =
                 format!("* 1 FETCH (BODY[TEXT]<{start}> {{{}}}\r\n", bytes.len()).into_bytes();
             expected.extend_from_slice(bytes);
@@ -2902,6 +3061,7 @@ pub(crate) mod tests {
         trashed: Mutex<Vec<IdTupleGenerated>>,
         deleted: Mutex<Vec<(Vec<IdTupleGenerated>, String)>>,
         fail_expunge: Mutex<bool>,
+        fail_seen: Mutex<bool>,
         unread_calls: Mutex<Vec<(Vec<IdTupleGenerated>, bool)>>,
         sent: Mutex<Vec<ParsedMessage>>,
         moved: Mutex<Vec<(Vec<IdTupleGenerated>, String)>>,
@@ -2921,6 +3081,7 @@ pub(crate) mod tests {
                 trashed: Mutex::new(Vec::new()),
                 deleted: Mutex::new(Vec::new()),
                 fail_expunge: Mutex::new(false),
+                fail_seen: Mutex::new(false),
                 unread_calls: Mutex::new(Vec::new()),
                 sent: Mutex::new(Vec::new()),
                 moved: Mutex::new(Vec::new()),
@@ -3731,9 +3892,14 @@ pub(crate) mod tests {
             unread: bool,
         ) -> Result<(), String> {
             self.unread_calls.lock().unwrap().push((mail_ids, unread));
+            if *self.fail_seen.lock().unwrap() {
+                return Err("server unavailable".into());
+            }
             Ok(())
         }
         async fn trash_mails(&self, mail_ids: Vec<IdTupleGenerated>) -> Result<(), String> {
+            // Let a concurrent CLOSE run before this call returns.
+            tokio::task::yield_now().await;
             if *self.fail_expunge.lock().unwrap() {
                 return Err("server unavailable".into());
             }
@@ -4034,7 +4200,8 @@ pub(crate) mod tests {
 
         // Mark as read
         let resp = session.handle_command("A003 STORE 1 +FLAGS (\\Seen)").await;
-        assert!(resp[0].contains("OK"));
+        assert_eq!(resp[0], "* 1 FETCH (FLAGS (\\Seen))\r\n");
+        assert!(resp.last().unwrap().contains("OK"));
 
         // Verify backend was called
         let calls = backend.unread_calls.lock().unwrap();
@@ -4148,7 +4315,10 @@ pub(crate) mod tests {
             assert_eq!(resp, vec!["A004 NO EXPUNGE failed\r\n"], "{path}");
             assert_eq!(session.mails.len(), 2, "{path}");
             assert_eq!(session.mails[1].uid, 2, "{path}");
-            assert!(session.mails[1].deleted, "{path}");
+            assert!(
+                session.handle_command("x FETCH 2 FLAGS").await[0].contains(r"\Deleted"),
+                "{path}"
+            );
             assert!(backend.trashed.lock().unwrap().is_empty());
             assert!(backend.deleted.lock().unwrap().is_empty());
 
@@ -5169,6 +5339,248 @@ pub(crate) mod tests {
         list.iter().map(|id| id.element_id.to_string()).collect()
     }
 
+    #[tokio::test]
+    async fn store_replacement_cancels_a_permanent_delete() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend.clone()).await;
+        s.store
+            .set_folder("trash", vec![stored_mail("m", 7, false)])
+            .await;
+        s.handle_command("a SELECT Trash").await;
+        s.handle_command(r"b UID STORE 7 +FLAGS.SILENT (\Deleted)")
+            .await;
+        s.handle_command("c UID STORE 7 FLAGS.SILENT ()").await;
+        let reply = s.handle_command("d UID EXPUNGE 7").await;
+        assert!(backend.deleted.lock().unwrap().is_empty());
+        assert_eq!(reply, ["d OK UID EXPUNGE completed\r\n"]);
+        assert_eq!(
+            s.handle_command("e UID FETCH 7 FLAGS").await[0],
+            "* 1 FETCH (UID 7 FLAGS ())\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn store_flags_reports_changes_unless_silent() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend).await;
+        s.handle_command("a SELECT INBOX").await;
+        let r = s
+            .handle_command(r"b UID STORE 2 +Flags (\Seen \Deleted)")
+            .await;
+        assert_eq!(
+            r,
+            [
+                "* 2 FETCH (UID 2 FLAGS (\\Seen \\Deleted))\r\n",
+                "b OK UID STORE completed\r\n"
+            ]
+        );
+        let r = s.handle_command(r"c STORE 2 FLAGS (\Seen)").await;
+        assert_eq!(
+            r,
+            ["* 2 FETCH (FLAGS (\\Seen))\r\n", "c OK STORE completed\r\n"]
+        );
+        let r = s
+            .handle_command(r"d UID STORE 2 -FLAGS.SILENT (\Seen)")
+            .await;
+        assert_eq!(r, ["d OK UID STORE completed\r\n"]);
+        assert_eq!(
+            s.handle_command("e UID FETCH 2 FLAGS").await[0],
+            "* 2 FETCH (UID 2 FLAGS ())\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn store_flags_failed_seen_update_does_not_arm_a_deletion() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend.clone()).await;
+        s.handle_command("a SELECT INBOX").await;
+        s.handle_command(r"b UID STORE 1 +FLAGS.SILENT (\Deleted)")
+            .await;
+        *backend.fail_seen.lock().unwrap() = true;
+        // Replacing the flags still cancels the mark.
+        let r = s.handle_command(r"c UID STORE 1 FLAGS (\Seen)").await;
+        assert_eq!(r.last().unwrap(), "c OK UID STORE completed\r\n");
+        let r = s
+            .handle_command(r"d UID STORE 2 +FLAGS (\Seen \Deleted)")
+            .await;
+        assert_eq!(r, ["d NO UID STORE failed\r\n"]);
+        s.handle_command("e EXPUNGE").await;
+        assert!(backend.trashed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn store_seen_refused_by_tuta_answers_ok_with_the_unchanged_flags() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend.clone()).await;
+        s.handle_command("a SELECT INBOX").await;
+        s.handle_command(r"b UID STORE 1 -FLAGS (\Seen)").await;
+        *backend.fail_seen.lock().unwrap() = true;
+        assert_eq!(
+            s.handle_command(r"c UID STORE 1 +FLAGS (\Seen)").await,
+            [
+                "* 1 FETCH (UID 1 FLAGS ())\r\n",
+                "c OK UID STORE completed\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_marks_a_tuta_draft_for_uid_expunge() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend.clone()).await;
+        let mut draft = stored_mail("d", 3, true);
+        draft.mail.state = 0;
+        s.store.set_folder_list(vec![drafts_folder()]).await;
+        s.store.set_folder("drafts", vec![draft]).await;
+        s.handle_command("a SELECT Drafts").await;
+        assert!(s.handle_command("b UID FETCH 3 FLAGS").await[0].contains(r"\Draft"));
+        assert_eq!(
+            s.handle_command("b1 UID SEARCH DRAFT").await[0],
+            "* SEARCH 3\r\n"
+        );
+        assert_eq!(
+            s.handle_command("b2 UID SEARCH UNDRAFT").await[0].trim(),
+            "* SEARCH"
+        );
+        let r = s
+            .handle_command(r"c UID STORE 3 +Flags (\Seen \Deleted)")
+            .await;
+        assert!(r[0].contains(r"\Draft"));
+        s.handle_command("d UID EXPUNGE 3").await;
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["d"]);
+        assert!(backend.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expunge_rechecks_marks_across_connections_and_reselection() {
+        let backend = Arc::new(MockBackend::new());
+        let mut a = inbox_and_trash(backend.clone()).await;
+        let mut b = ImapSession::new(a.store.clone(), backend.clone(), None, None);
+        b.handle_command("a LOGIN u p").await;
+        a.handle_command("a SELECT INBOX").await;
+        b.handle_command("b SELECT INBOX").await;
+        a.handle_command(r"c UID STORE 1:2 +FLAGS.SILENT (\Deleted)")
+            .await;
+        assert_eq!(
+            b.handle_command("d UID SEARCH DELETED").await[0],
+            "* SEARCH 1 2\r\n"
+        );
+        a.handle_command("e UNSELECT").await;
+        a.handle_command("f SELECT INBOX").await;
+        assert!(a.handle_command("g UID FETCH 1 FLAGS").await[0].contains(r"\Deleted"));
+        b.handle_command(r"h UID STORE 1 -FLAGS.SILENT (\Deleted)")
+            .await;
+        let (expunge, close) =
+            tokio::join!(a.handle_command("i EXPUNGE"), b.handle_command("j CLOSE"));
+        assert!(expunge.last().unwrap().starts_with("i OK"));
+        assert!(close.last().unwrap().starts_with("j OK"));
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m2"]);
+    }
+
+    #[tokio::test]
+    async fn deleted_mark_does_not_survive_a_move_out_of_trash() {
+        let backend = Arc::new(MockBackend::new());
+        let mut a = inbox_and_trash(backend.clone()).await;
+        a.store
+            .set_folder("trash", vec![stored_mail("m", 7, false)])
+            .await;
+        let mut b = signed_in(&a.store).await;
+        a.handle_command("a SELECT Trash").await;
+        b.handle_command("b SELECT Trash").await;
+        a.handle_command(r"c UID STORE 7 +FLAGS.SILENT (\Deleted)")
+            .await;
+        let moved = b.handle_command("d UID MOVE 7 INBOX").await;
+        assert!(moved.last().unwrap().starts_with("d OK"));
+        a.handle_command("e CLOSE").await;
+        assert!(backend.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleted_mark_survives_restart_and_a_failed_close() {
+        let dir = std::env::temp_dir().join(format!("tb-deleted-{}", rand::random::<u64>()));
+        let backend = Arc::new(MockBackend::with_mails(vec![make_mail(
+            "m", "subject", true,
+        )]));
+        for step in 0..3 {
+            let local = open_cache(&dir);
+            let store = MailStore::new();
+            store.set_folder_list(vec![inbox_folder()]).await;
+            crate::sync::load_cached_folder(&store, &local, &inbox_folder())
+                .await
+                .unwrap();
+            crate::sync::sync_folder(&store, &local, &*backend, &inbox_folder())
+                .await
+                .unwrap();
+            let mut s = ImapSession::new(store, backend.clone(), None, Some(local.clone()));
+            s.handle_command("a LOGIN u p").await;
+            s.handle_command("b SELECT INBOX").await;
+            if step == 0 {
+                s.handle_command(r"c UID STORE 1 +FLAGS.SILENT (\Deleted)")
+                    .await;
+                s.handle_command("d LOGOUT").await;
+            } else {
+                assert!(s.handle_command("c UID FETCH 1 FLAGS").await[0].contains(r"\Deleted"));
+                *backend.fail_expunge.lock().unwrap() = step == 1;
+                s.handle_command("d CLOSE").await;
+            }
+            assert_eq!(local.deleted_uids("inbox").unwrap().contains(&1), step < 2);
+        }
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expunge_rechecks_a_mail_moved_by_another_client() {
+        let dir = std::env::temp_dir().join(format!("tb-moved-{}", rand::random::<u64>()));
+        let local = open_cache(&dir);
+        let backend = Arc::new(MockBackend::with_mails(vec![make_mail(
+            "m", "subject", true,
+        )]));
+        let store = MailStore::new();
+        store.set_folder_list(vec![inbox_folder()]).await;
+        crate::sync::sync_folder(&store, &local, &*backend, &inbox_folder())
+            .await
+            .unwrap();
+        let mut s = ImapSession::new(store, backend.clone(), None, Some(local.clone()));
+        s.handle_command("a LOGIN u p").await;
+        s.handle_command("b SELECT INBOX").await;
+        s.handle_command(r"c UID STORE 1 +FLAGS.SILENT (\Deleted)")
+            .await;
+        assert!(local.deleted_uids("inbox").unwrap().contains(&1));
+        // The event reached disk while this selection still shows the old UID.
+        let mut m = local.load_folder_metadata("inbox").unwrap().remove(0);
+        m.folder_id = "archive".into();
+        local.upsert_mail_metadata(&m).unwrap();
+        assert_eq!(
+            s.handle_command("d EXPUNGE").await,
+            ["d OK EXPUNGE completed\r\n"]
+        );
+        assert!(backend.trashed.lock().unwrap().is_empty());
+        assert!(s
+            .handle_command(r"e UID STORE 1 +FLAGS.SILENT (\Deleted)")
+            .await[0]
+            .starts_with("e NO"));
+        drop(s);
+        drop(local);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_store_cannot_mark_mail_for_expunge() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend.clone()).await;
+        s.handle_command("a SELECT INBOX").await;
+        for args in [
+            r"1: +FLAGS (\Deleted)",
+            r"1 XFLAGS (\Deleted)",
+            r"1 +FLAGS (\Deleted",
+        ] {
+            assert!(s.handle_command(&format!("b UID STORE {args}")).await[0].starts_with("b BAD"));
+        }
+        s.handle_command("c EXPUNGE").await;
+        assert!(backend.trashed.lock().unwrap().is_empty());
+    }
+
     /// Convey deletes as Geary does: UID COPY to Trash, flag \Deleted, UID
     /// EXPUNGE (#135), in lower case as its log shows. The copy changes
     /// nothing; the expunge sends the mail to Trash.
@@ -5351,15 +5763,15 @@ pub(crate) mod tests {
         assert!(r[0].starts_with("a NO"), "{r:?}");
         assert_eq!(session.state, State::Authenticated);
 
-        session.handle_command("b EXAMINE INBOX").await;
-        session.mails[0].deleted = true;
+        session.handle_command("b SELECT INBOX").await;
+        session.handle_command(r"c STORE 2 +FLAGS (\Deleted)").await;
+        session.handle_command("c2 EXAMINE INBOX").await;
         let r = session.handle_command("d CLOSE").await;
         assert_eq!(r, vec!["d OK CLOSE completed\r\n"]);
         assert!(backend.trashed.lock().unwrap().is_empty());
 
         // A failed removal still leaves the mailbox, and removes nothing.
         session.handle_command("e SELECT INBOX").await;
-        session.handle_command("f STORE 2 +FLAGS (\\Deleted)").await;
         *backend.fail_expunge.lock().unwrap() = true;
         let r = session.handle_command("g CLOSE").await;
         assert_eq!(r, vec!["g OK CLOSE completed\r\n"]);
@@ -5368,7 +5780,6 @@ pub(crate) mod tests {
 
         *backend.fail_expunge.lock().unwrap() = false;
         session.handle_command("h SELECT INBOX").await;
-        session.handle_command("i STORE 2 +FLAGS (\\Deleted)").await;
         let r = session.handle_command("j CLOSE").await;
         assert_eq!(r, vec!["j OK CLOSE completed\r\n"]);
         assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m2"]);
