@@ -1141,16 +1141,17 @@ async fn sync_folder_metadata(
 
 /// Event-bus fallback refreshes just one folder. Startup defers pruning
 /// until it knows whether another folder contains a moved mail.
+/// Returns whether the listing was complete enough to advance the cursor.
 pub(crate) async fn sync_folder(
     store: &MailStore,
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     folder: &FolderInfo,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let listing = sync_folder_metadata(store, local_store, backend, folder).await?;
     if !listing.complete {
         warn!("Partial folder refresh, keeping unlisted cached mail");
-        return Ok(());
+        return Ok(false);
     }
     let current_ids: Vec<_> = listing.items.iter().map(String::as_str).collect();
     match local_store.delete_mails_not_in(&folder.id, &current_ids) {
@@ -1177,7 +1178,7 @@ pub(crate) async fn sync_folder(
         ),
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// The mails `prefetch_details` covers: the newest `limit` of a folder, or all
