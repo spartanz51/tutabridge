@@ -45,6 +45,12 @@ pub struct FolderInfo {
     pub special_use: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct LabelInfo {
+    pub id: IdTupleGenerated,
+    pub name: String,
+}
+
 /// IMAP hierarchy delimiter used to build nested folder paths.
 pub const IMAP_DELIMITER: char = '/';
 
@@ -103,6 +109,9 @@ pub trait MailBackend: Send + Sync {
     /// Sync can merge a partial response. Backups still require complete lists.
     async fn folders_for_sync(&self) -> Result<Listing<FolderInfo>, String> {
         self.list_folders().await.map(Listing::folders)
+    }
+    async fn mail_sets_for_sync(&self) -> Result<(Listing<FolderInfo>, Vec<LabelInfo>), String> {
+        Ok((self.folders_for_sync().await?, Vec::new()))
     }
     async fn mails_for_sync(&self, folder: &FolderInfo) -> Result<Listing<Mail>, String> {
         self.load_mail_ids_for_folder(folder, 0)
@@ -167,6 +176,14 @@ pub trait MailBackend: Send + Sync {
         mail_ids: Vec<IdTupleGenerated>,
         target: &FolderInfo,
     ) -> Result<(), String>;
+    async fn apply_labels(
+        &self,
+        _mails: Vec<IdTupleGenerated>,
+        _added: Vec<IdTupleGenerated>,
+        _removed: Vec<IdTupleGenerated>,
+    ) -> Result<(), String> {
+        Err("labels are not supported by this backend".into())
+    }
     async fn send_mail(&self, msg: &ParsedMessage) -> Result<(), String>;
     /// Save a message as a draft on the server and return its id. A draft is
     /// the only mail Tuta can create that is not sent, which is what makes an
@@ -1369,6 +1386,10 @@ impl MailBackend for TutaSession {
     }
 
     async fn folders_for_sync(&self) -> Result<Listing<FolderInfo>, String> {
+        Ok(self.mail_sets_for_sync().await?.0)
+    }
+
+    async fn mail_sets_for_sync(&self) -> Result<(Listing<FolderInfo>, Vec<LabelInfo>), String> {
         let mailbox = self.load_mailbox().await.map_err(|e| format!("{e}"))?;
         let folder_system = self
             .load_folders(&mailbox)
@@ -1420,7 +1441,14 @@ impl MailBackend for TutaSession {
         }
         let mut listing = Listing::folders(result);
         listing.complete &= complete;
-        Ok(listing)
+        let labels = folder_system
+            .label_paths()
+            .map(|(id, name)| LabelInfo {
+                id: id.clone(),
+                name,
+            })
+            .collect();
+        Ok((listing, labels))
     }
 
     async fn set_unread_status(
@@ -1469,6 +1497,18 @@ impl MailBackend for TutaSession {
         );
         MailExtensions::new(self.logged_in.clone())
             .move_mails(mail_ids, target_folder)
+            .await
+            .map_err(|e| format!("{e}"))
+    }
+
+    async fn apply_labels(
+        &self,
+        mails: Vec<IdTupleGenerated>,
+        added: Vec<IdTupleGenerated>,
+        removed: Vec<IdTupleGenerated>,
+    ) -> Result<(), String> {
+        MailExtensions::new(self.logged_in.clone())
+            .apply_labels(mails, added, removed)
             .await
             .map_err(|e| format!("{e}"))
     }

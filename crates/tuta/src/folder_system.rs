@@ -2,7 +2,7 @@
 use crate::entities::generated::tutanota::{Mail, MailSet};
 use crate::GeneratedId;
 use num_enum::TryFromPrimitive;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tutasdk::IdTupleGenerated;
 
 /// Folder type of a `MailSet`, as in TS `MailSetKind`. Values this code does
@@ -75,6 +75,7 @@ pub struct FolderSystem {
     system_subtrees: Vec<FolderSubtree>,
     custom_subtrees: Vec<FolderSubtree>,
     imported_mail_set: Option<MailSet>,
+    labels: Vec<MailSet>,
 }
 
 impl FolderSystem {
@@ -83,6 +84,9 @@ impl FolderSystem {
         // Group children by their parent's element id.
         let mut children_by_parent: HashMap<GeneratedId, Vec<MailSet>> = HashMap::new();
         for folder in &folders {
+            if folder.kind() == MailSetKind::Label {
+                continue;
+            }
             if let Some(parent) = &folder.parentFolder {
                 children_by_parent
                     .entry(parent.element_id.clone())
@@ -94,6 +98,7 @@ impl FolderSystem {
         let mut system: Vec<MailSet> = Vec::new();
         let mut top_level_custom: Vec<MailSet> = Vec::new();
         let mut imported_mail_set: Option<MailSet> = None;
+        let mut labels = Vec::new();
         for folder in folders {
             if folder.is_visible_system() {
                 system.push(folder);
@@ -101,6 +106,8 @@ impl FolderSystem {
                 top_level_custom.push(folder);
             } else if folder.kind() == MailSetKind::Imported && imported_mail_set.is_none() {
                 imported_mail_set = Some(folder);
+            } else if folder.kind() == MailSetKind::Label {
+                labels.push(folder);
             }
         }
 
@@ -120,7 +127,34 @@ impl FolderSystem {
             system_subtrees,
             custom_subtrees,
             imported_mail_set,
+            labels,
         }
+    }
+
+    pub fn label_paths(&self) -> impl Iterator<Item = (&IdTupleGenerated, String)> {
+        let by_id: HashMap<_, _> = self
+            .labels
+            .iter()
+            .filter_map(|label| Some((label.element_id()?, label)))
+            .collect();
+        self.labels.iter().filter_map(move |label| {
+            let id = label._id.as_ref()?;
+            let mut path = vec![label.name.as_str()];
+            let mut seen = HashSet::from([&id.element_id]);
+            let mut parent = label.parentFolder.as_ref();
+            while let Some(parent_id) = parent {
+                if !seen.insert(&parent_id.element_id) {
+                    break;
+                }
+                let Some(ancestor) = by_id.get(&parent_id.element_id) else {
+                    break;
+                };
+                path.push(&ancestor.name);
+                parent = ancestor.parentFolder.as_ref();
+            }
+            path.reverse();
+            Some((id, path.join("/")))
+        })
     }
 
     /// Search for a specific system folder type. Some mailboxes may not have
@@ -454,6 +488,9 @@ mod tests {
         let fs = FolderSystem::new(vec![
             mail_set("inbox", MailSetKind::Inbox, "", None),
             mail_set("label1", MailSetKind::Label, "Work", None),
+            mail_set("label2", MailSetKind::Label, "Receipts", Some("label1")),
+            mail_set("label3", MailSetKind::Label, "Home", None),
+            mail_set("label4", MailSetKind::Label, "Receipts", Some("label3")),
             mail_set("imp", MailSetKind::Imported, "Imported", None),
         ]);
         assert!(fs.custom_folders_of_parent(None).is_empty());
@@ -462,6 +499,16 @@ mod tests {
             Some(MailSetKind::Imported)
         );
         assert!(fs.folder_by_id(&GeneratedId("label1".to_owned())).is_none());
+        assert_eq!(fs.indented_list().len(), 1);
+        assert_eq!(
+            fs.label_paths().collect::<Vec<_>>(),
+            [
+                (&id("label1"), "Work".into()),
+                (&id("label2"), "Work/Receipts".into()),
+                (&id("label3"), "Home".into()),
+                (&id("label4"), "Home/Receipts".into()),
+            ]
+        );
     }
 
     #[test]

@@ -42,8 +42,8 @@ const TUTANOTA_APP: &str = "tutanota";
 const MAIL_TYPE_ID: i64 = 97;
 /// `MailSetEntry` entity — placement of a mail inside a folder/MailSet.
 const MAIL_SET_ENTRY_TYPE_ID: i64 = 1450;
-/// `MailSet` entity — the folder itself (custom folders are created /
-/// renamed / deleted by mutating MailSet entries).
+/// `MailSet` entity — a folder or label, created, renamed or deleted by
+/// mutating MailSet entries.
 const MAIL_SET_TYPE_ID: i64 = 429;
 
 const FIRST_RETRY: Duration = Duration::from_secs(5);
@@ -602,8 +602,9 @@ async fn refresh_folder_list(
     local_store: &LocalStore,
     backend: &dyn MailBackend,
 ) -> bool {
-    match backend.folders_for_sync().await {
-        Ok(listing) => {
+    match backend.mail_sets_for_sync().await {
+        Ok((listing, labels)) => {
+            store.set_labels(labels).await;
             let mut folders = listing.items;
             let known: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
             if !listing.complete || folders.is_empty() {
@@ -1222,7 +1223,7 @@ pub(crate) mod startup_tests {
     use super::*;
     use crate::mail::parser::ParsedMessage;
     use crate::sync::{mail_to_metadata, run_syncer};
-    use crate::tuta::Listing;
+    use crate::tuta::{LabelInfo, Listing};
     use crypto_primitives::aes::Aes256Key;
     use crypto_primitives::key::GenericAesKey;
     use crypto_primitives::randomizer_facade::RandomizerFacade;
@@ -1316,6 +1317,7 @@ pub(crate) mod startup_tests {
         failed_folder_lists: std::sync::atomic::AtomicUsize,
         mail_not_found: bool,
         partial_reads: usize,
+        labels: Vec<LabelInfo>,
         inbox_reads: Arc<std::sync::atomic::AtomicUsize>,
         /// While true, the last mail of `listed` cannot be decrypted.
         locked: Arc<std::sync::atomic::AtomicBool>,
@@ -1325,6 +1327,12 @@ pub(crate) mod startup_tests {
     }
     #[async_trait::async_trait]
     impl MailBackend for OfflineBackend {
+        async fn mail_sets_for_sync(
+            &self,
+        ) -> Result<(Listing<FolderInfo>, Vec<LabelInfo>), String> {
+            Ok((self.folders_for_sync().await?, self.labels.clone()))
+        }
+
         async fn mails_for_sync(&self, f: &FolderInfo) -> Result<Listing<Mail>, String> {
             let mails = self.load_mail_ids_for_folder(f, 0).await?;
             let mut listing = Listing::mails(mails);
@@ -1336,6 +1344,7 @@ pub(crate) mod startup_tests {
             }
             Ok(listing)
         }
+
         async fn load_mail_ids_for_folder(
             &self,
             f: &FolderInfo,
@@ -2312,6 +2321,55 @@ pub(crate) mod startup_tests {
         stop.send(true).unwrap();
         syncer.await.unwrap();
         store
+    }
+
+    #[tokio::test]
+    async fn label_list_loads_at_startup_and_refreshes_on_mail_set_update() {
+        let dir = std::env::temp_dir().join(format!("tb_labels_{}", rand::random::<u64>()));
+        let key = GenericAesKey::Aes256(Aes256Key::from_bytes(&[9; 32]).unwrap());
+        let ls =
+            Arc::new(LocalStore::open(&dir.join("store.db"), &dir.join("mails"), key).unwrap());
+        let label = IdTupleGenerated::new(id("sets"), id("label"));
+        let backend = |name: &str| OfflineBackend {
+            listed: Some(vec![]),
+            labels: vec![LabelInfo {
+                id: label.clone(),
+                name: name.into(),
+            }],
+            ..Default::default()
+        };
+        let store = sync_until_ready(&ls, backend("Before")).await;
+        assert_eq!(store.labels().await[0].name, "Before");
+
+        let batch = EntityUpdateBatch {
+            batch_id: "batch1".into(),
+            group_id: "group".into(),
+            updates: vec![EntityUpdateEvent {
+                application: TUTANOTA_APP.into(),
+                type_id: MAIL_SET_TYPE_ID,
+                instance_list_id: "sets".into(),
+                instance_id: "label".into(),
+                operation: Operation::Update,
+                instance: None,
+                blob_instance: None,
+            }],
+        };
+        apply_batch(
+            &store,
+            &ls,
+            &backend("After"),
+            &batch,
+            &mut Repairs::default(),
+            &mut Repairs::default(),
+        )
+        .await;
+        let labels = store.labels().await;
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].id, label);
+        assert_eq!(labels[0].name, "After");
+        assert_eq!(store.list_folders().await.len(), 1);
+        drop((ls, store));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

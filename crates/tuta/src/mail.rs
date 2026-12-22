@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tutasdk::crypto::crypto_facade::{BucketKeyError, ResolvedSessionKey};
 use tutasdk::entities::generated::tutanota::{
-    DeleteMailData, Mail, MailBox, MailDetails, MailDetailsBlob, MailDetailsDraft, MailSet,
-    MoveMailData, TutanotaFile,
+    ApplyLabelServicePostIn, DeleteMailData, Mail, MailBox, MailDetails, MailDetailsBlob,
+    MailDetailsDraft, MailSet, MoveMailData, TutanotaFile,
 };
 use tutasdk::entities::{
     entity_facade::{
@@ -19,11 +19,11 @@ use tutasdk::entities::{
     },
     Entity,
 };
-use tutasdk::services::generated::tutanota::{MailService, MoveMailService};
+use tutasdk::services::generated::tutanota::{ApplyLabelService, MailService, MoveMailService};
 use tutasdk::tutanota_constants::ArchiveDataType;
 use tutasdk::{ApiCallError, GeneratedId, IdTupleGenerated, ListLoadDirection, LoggedInSdk};
 
-/// Maximum number of mails moved or deleted per request. Larger batches
+/// Maximum number of mails moved, labelled or deleted per request. Larger batches
 /// are rejected with HTTP Bad Request.
 const MAIL_BATCH_LIMIT: usize = 50;
 
@@ -163,6 +163,39 @@ impl MailExtensions {
                     Default::default(),
                 )
                 .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn apply_labels(
+        &self,
+        mut mails: Vec<IdTupleGenerated>,
+        added: Vec<IdTupleGenerated>,
+        removed: Vec<IdTupleGenerated>,
+    ) -> Result<(), ApiCallError> {
+        // The Tuta client sends one mail list at a time.
+        mails.sort_unstable_by(|a, b| {
+            a.list_id
+                .as_str()
+                .cmp(b.list_id.as_str())
+                .then_with(|| a.element_id.as_str().cmp(b.element_id.as_str()))
+        });
+        mails.dedup();
+        for list in mails.chunk_by(|a, b| a.list_id == b.list_id) {
+            for chunk in list.chunks(MAIL_BATCH_LIMIT) {
+                self.sdk
+                    .get_service_executor()
+                    .post::<ApplyLabelService>(
+                        ApplyLabelServicePostIn {
+                            _format: 0,
+                            mails: chunk.to_vec(),
+                            addedLabels: added.clone(),
+                            removedLabels: removed.clone(),
+                        },
+                        Default::default(),
+                    )
+                    .await?;
+            }
         }
         Ok(())
     }
