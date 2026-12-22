@@ -70,7 +70,8 @@ def tag_key(tag):
 
 
 def scheduled_today(today):
-    return (today - date(2026, 10, 19)).days % 14 == 0
+    # GitHub can start the Monday cron after midnight: the week decides, not the day.
+    return (today - date(2026, 10, 19)).days % 14 < 7
 
 
 def base_at(ref):

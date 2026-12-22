@@ -114,8 +114,9 @@ permission, which only concerns instances of a group the user is not in.
 ## Automatic releases
 
 Every other Monday at 06:00 UTC (anchor 2026-10-19), sdk-bump.yml selects the
-latest official release. The alternate weekly wake only resumes an unfinished
-release. A manual dispatch bypasses the calendar guard. The GUI's six-hour
+latest official release. GitHub can start that run many hours late, so the
+calendar guard accepts the whole week. The alternate weekly wake only resumes an
+unfinished release. A manual dispatch bypasses the guard. The GUI's six-hour
 update check is independent.
 
 The isolated verifier prepares the SDK, tests each patch and resolves the

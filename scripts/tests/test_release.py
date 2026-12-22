@@ -42,7 +42,12 @@ class CalendarAndVersions(unittest.TestCase):
     def test_calendar_crosses_year_without_reset(self):
         start = date(2026, 10, 19)
         for offset in range(400):
-            self.assertEqual(sdk.scheduled_today(start + timedelta(days=offset)), offset % 14 == 0)
+            self.assertEqual(sdk.scheduled_today(start + timedelta(days=offset)), offset % 14 < 7)
+
+    def test_monday_run_started_the_next_day_still_counts(self):
+        # The run of Monday 2026-12-14 started on the 15th at 00:08 UTC.
+        self.assertTrue(sdk.scheduled_today(date(2026, 12, 15)))
+        self.assertFalse(sdk.scheduled_today(date(2026, 12, 22)))
 
     def test_numeric_latest_not_lexical(self):
         self.assertGreater(sdk.tag_key('tutanota-release-1000.270101.0'), sdk.tag_key('tutanota-release-999.261231.0'))

@@ -1,6 +1,7 @@
 name: SDK bump
 
-# Cron has no fortnightly syntax. The date guard permits every other Monday.
+# Cron has no fortnightly syntax. The date guard permits every other week, so
+# a run that GitHub starts late still counts.
 # SDK tests run without credentials; fresh Git-only jobs publish/integrate.
 on:
   schedule:
