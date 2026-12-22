@@ -320,6 +320,7 @@ impl EventBusClient {
 
             // Read frames until the connection closes.
             let mut close_hint: Option<CloseAction> = None;
+            let mut read_deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
             let close_reason = loop {
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -328,13 +329,30 @@ impl EventBusClient {
                         return Err(EventBusError::Stopped);
                     }
                     Some(()) = ping_rx.recv() => {
-                        if let Err(e) = stream.send(Message::Ping(Vec::new())).await {
-                            warn!("ws heartbeat send failed: {e}");
-                            break "heartbeat-send-failed";
+                        match tokio::time::timeout_at(
+                            read_deadline,
+                            stream.send(Message::Ping(Vec::new())),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                warn!("ws heartbeat send failed: {e}");
+                                break "heartbeat-send-failed";
+                            }
+                            Err(_) => {
+                                warn!(
+                                    "ws: no frame for {}s, forcing reconnect (probable zombie socket)",
+                                    IDLE_TIMEOUT.as_secs()
+                                );
+                                break "idle-timeout";
+                            }
                         }
                         debug!("ws heartbeat ping sent");
+                        // Only an incoming frame resets the read deadline.
+                        continue;
                     }
-                    frame = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => match frame {
+                    frame = tokio::time::timeout_at(read_deadline, stream.next()) => match frame {
                         Err(_) => {
                             warn!(
                                 "ws: no frame for {}s, forcing reconnect (probable zombie socket)",
@@ -356,9 +374,6 @@ impl EventBusClient {
                             },
                             Err(e) => warn!("ws parse: {e}"),
                         },
-                        Ok(Some(Ok(Message::Ping(p)))) => {
-                            let _ = stream.send(Message::Pong(p)).await;
-                        }
                         Ok(Some(Ok(Message::Pong(_)))) => {
                             debug!("ws pong received");
                         }
@@ -372,9 +387,11 @@ impl EventBusClient {
                             close_hint = Some(action);
                             break "close-frame";
                         }
+                        // Tungstenite queues pongs and flushes them on the next read.
                         Ok(Some(Ok(_))) => {}
                     },
                 }
+                read_deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
             };
             heartbeat.abort();
             debug!("ws inner loop exited: {close_reason}");
@@ -978,10 +995,29 @@ mod tests {
         )
     }
 
-    /// Accepts one connection, hands the socket to `script`, and returns the
-    /// path the client asked for.
+    /// Completes a server-side WebSocket handshake and returns the socket plus
+    /// the request URI path.
     // The handshake callback's error type is tungstenite's, large by design.
     #[allow(clippy::result_large_err)]
+    async fn accept_capturing_path(tcp: tokio::net::TcpStream) -> (ServerSocket, String) {
+        let path = Arc::new(Mutex::new(String::new()));
+        let seen = Arc::clone(&path);
+        let socket = tokio_tungstenite::accept_hdr_async(
+            tcp,
+            move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                  response| {
+                *seen.lock().unwrap() = request.uri().to_string();
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        let captured = path.lock().unwrap().clone();
+        (socket, captured)
+    }
+
+    /// Accepts one connection, hands the socket to `script`, and returns the
+    /// path the client asked for.
     async fn serve_once<F, Fut>(script: F) -> (u16, tokio::task::JoinHandle<String>)
     where
         F: FnOnce(ServerSocket) -> Fut + Send + 'static,
@@ -991,20 +1027,8 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            let path = Arc::new(Mutex::new(String::new()));
-            let seen = Arc::clone(&path);
-            let socket = tokio_tungstenite::accept_hdr_async(
-                tcp,
-                move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
-                      response| {
-                    *seen.lock().unwrap() = request.uri().to_string();
-                    Ok(response)
-                },
-            )
-            .await
-            .unwrap();
+            let (socket, path) = accept_capturing_path(tcp).await;
             script(socket).await;
-            let path = path.lock().unwrap().clone();
             path
         });
         (port, server)
@@ -1025,6 +1049,7 @@ mod tests {
                 .unwrap();
             socket.send(Message::Text(BATCH.into())).await.unwrap();
             socket.send(Message::Ping(vec![1, 2, 3])).await.unwrap();
+            let pong = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
             // An unreadable message, a pong and a binary frame are skipped.
             socket
                 .send(Message::Text("entityUpdate;{".into()))
@@ -1036,15 +1061,8 @@ mod tests {
                 .send(Message::Text("initialSyncWorkEstimate;7".into()))
                 .await
                 .unwrap();
-            let mut pong = None;
-            while let Some(Ok(frame)) = socket.next().await {
-                match frame {
-                    Message::Pong(payload) => pong = Some(payload),
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-            assert_eq!(pong, Some(vec![1, 2, 3]));
+            assert!(matches!(pong, Ok(Some(Ok(Message::Pong(data)))) if data == [1, 2, 3]));
+            assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
         })
         .await;
         let client = Arc::new(client_for(port));
@@ -1145,6 +1163,171 @@ mod tests {
             Err(EventBusError::Stopped)
         ));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outgoing_pings_do_not_keep_a_silent_connection_alive() {
+        let (port, server) = serve_once(|socket| async move {
+            // Keep the connection open without reading pings (which would trigger pongs).
+            tokio::time::sleep(IDLE_TIMEOUT * 2).await;
+            drop(socket);
+        })
+        .await;
+        let client = client_for(port);
+        let mut state = client.state();
+        let (tx, _rx) = mpsc::channel(8);
+        let (stop, shutdown) = watch::channel(false);
+        let running = tokio::spawn(async move {
+            client
+                .run("token".into(), "user".into(), tx, shutdown)
+                .await
+        });
+
+        wait_for(&mut state, WsState::Connected).await;
+        tokio::time::pause();
+        tokio::time::timeout(
+            IDLE_TIMEOUT + Duration::from_secs(1),
+            wait_for(&mut state, WsState::Reconnecting),
+        )
+        .await
+        .expect("no reconnect after the read timeout");
+
+        stop.send(true).unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(EventBusError::Stopped)
+        ));
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn pongs_keep_an_idle_connection_alive_past_the_read_timeout() {
+        let (ping_tx, mut ping_rx) = mpsc::channel::<()>(4);
+        let (port, server) = serve_once(move |mut socket| async move {
+            while let Some(Ok(frame)) = socket.next().await {
+                match frame {
+                    Message::Ping(_) => {
+                        // Reading the Ping queued a Pong in tungstenite; flush it now.
+                        socket.flush().await.unwrap();
+                        let _ = ping_tx.send(()).await;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        let client = client_for(port);
+        let mut state = client.state();
+        let (tx, _rx) = mpsc::channel(8);
+        let (stop, shutdown) = watch::channel(false);
+        let running = tokio::spawn(async move {
+            client
+                .run("token".into(), "user".into(), tx, shutdown)
+                .await
+        });
+
+        wait_for(&mut state, WsState::Connected).await;
+        // Two heartbeat cycles push virtual time well past IDLE_TIMEOUT.
+        for _ in 0..2 {
+            tokio::time::pause();
+            tokio::time::advance(HEARTBEAT_INTERVAL).await;
+            // Resume so loopback TCP delivers the Ping/Pong without auto-advancing
+            // virtual time past read_deadline before the Pong arrives.
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(5), ping_rx.recv())
+                .await
+                .expect("timed out waiting for heartbeat ping")
+                .expect("server stopped before receiving ping");
+            // Let the client read the flushed Pong and extend read_deadline.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(*state.borrow_and_update(), WsState::Connected);
+        }
+
+        // Advance past the original IDLE_TIMEOUT (and past the first Pong's window):
+        // the second Pong must have moved read_deadline forward.
+        tokio::time::pause();
+        tokio::time::advance(IDLE_TIMEOUT - HEARTBEAT_INTERVAL + Duration::from_secs(5)).await;
+        tokio::time::resume();
+        tokio::task::yield_now().await;
+        assert_eq!(*state.borrow_and_update(), WsState::Connected);
+
+        stop.send(true).unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(EventBusError::Stopped)
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_reconnects_and_resumes_from_last_batch_ids() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // First connection: stay silent so the client hits the read timeout.
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let socket1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+
+            // Second connection: capture the reconnect URI and finish initial sync.
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let (mut socket2, captured) = accept_capturing_path(tcp2).await;
+            drop(socket1);
+            socket2
+                .send(Message::Text("initialSyncDone".into()))
+                .await
+                .unwrap();
+            while let Some(Ok(frame)) = socket2.next().await {
+                if matches!(frame, Message::Close(_)) {
+                    break;
+                }
+            }
+            captured
+        });
+
+        let client = client_for(port);
+        let ids = client.last_batch_ids();
+        let mut state = client.state();
+        let (tx, mut rx) = mpsc::channel(8);
+        let (stop, shutdown) = watch::channel(false);
+        let running = tokio::spawn(async move {
+            client
+                .run("token".into(), "user".into(), tx, shutdown)
+                .await
+        });
+
+        wait_for(&mut state, WsState::Connected).await;
+        ids.lock()
+            .unwrap()
+            .insert("group-1".into(), "batch-42".into());
+        tokio::time::pause();
+        tokio::time::timeout(
+            IDLE_TIMEOUT + Duration::from_secs(1),
+            wait_for(&mut state, WsState::Reconnecting),
+        )
+        .await
+        .expect("no reconnect after the read timeout");
+        // Advance past the small reconnect backoff (5-10s), then resume real time
+        // for the second loopback handshake.
+        tokio::time::advance(Duration::from_secs(RECONNECT_SMALL.1 + 1)).await;
+        tokio::time::resume();
+
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for message after reconnect");
+        assert!(matches!(msg, Some(EventBusMessage::InitialSyncDone)));
+
+        stop.send(true).unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(EventBusError::Stopped)
+        ));
+        let reconnect_path = server.await.unwrap();
+        assert!(
+            reconnect_path.contains("groupsToLastEventBatchIds=group-1=batch-42;"),
+            "unexpected reconnect path: {reconnect_path}"
+        );
     }
 
     #[tokio::test]
