@@ -300,6 +300,21 @@ where
         };
         if carries_secret {
             zeroize::Zeroize::zeroize(&mut *line);
+            // A client that signs in while the bridge starts would see no
+            // folders, and Thunderbird then drops its local copies. A BYE,
+            // since a NO here reads as a wrong password.
+            if session.is_authenticated()
+                && tokio::time::timeout(MAILBOX_WAIT, session.mailbox_loaded())
+                    .await
+                    .is_err()
+            {
+                log::warn!("IMAP session {session_id}: ended, the mailbox is still loading");
+                writer
+                    .write_all(b"* BYE [UNAVAILABLE] Mailbox still loading, try again later\r\n")
+                    .await?;
+                writer.shutdown().await?;
+                break;
+            }
         }
         for resp in &responses {
             debug!("IMAP S: {}", log_summary(resp));
@@ -320,6 +335,10 @@ where
 
     Ok(())
 }
+
+/// How long a client that signs in waits for the mailbox to be loaded.
+/// Usually about a second, right after the bridge starts.
+const MAILBOX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Largest APPEND message literal we will read into memory.
 const MAX_APPEND_BYTES: usize = 26_214_400;
@@ -613,8 +632,15 @@ mod tests {
         );
     }
 
-    async fn session_with_sent() -> ImapSession {
+    /// The store of a bridge that has finished starting.
+    fn loaded_store() -> Arc<MailStore> {
         let store = MailStore::new();
+        store.set_loaded();
+        store
+    }
+
+    async fn session_with_sent() -> ImapSession {
+        let store = loaded_store();
         let sent = FolderInfo {
             id: "sent".into(),
             list_id: "folders".into(),
@@ -677,6 +703,70 @@ mod tests {
         assert!(replies.ends_with("a1 OK LOGOUT completed\r\n"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_signs_in_during_the_start_waits_for_its_folders() {
+        for sign_in in ["LOGIN user pass", "AUTHENTICATE PLAIN\r\nAHVzZXIAcGFzcw=="] {
+            let script = format!("a1 {sign_in}\r\na2 LIST \"\" \"*\"\r\na3 LOGOUT\r\n");
+            let mut reader = BufReader::new(script.as_bytes());
+            let (mut writer, mut client) = tokio::io::duplex(1024);
+            let store = MailStore::new();
+            let backend = Arc::new(NoopBackend::default());
+            let mut session = ImapSession::new(store.clone(), backend, None, None);
+            let (_tx, mut store_watch) = watch::channel(0u64);
+            let mut replies = String::new();
+
+            let (served, (), read) = tokio::join!(
+                run_connection_loop(&mut reader, &mut writer, &mut session, &mut store_watch),
+                async {
+                    tokio::time::sleep(MAILBOX_WAIT / 2).await;
+                    store
+                        .set_folder_list(vec![FolderInfo {
+                            id: "inbox".into(),
+                            list_id: "folders".into(),
+                            entries_list_id: "ie".into(),
+                            kind: MailSetKind::Inbox,
+                            imap_path: "INBOX".into(),
+                            special_use: None,
+                        }])
+                        .await;
+                    store.set_loaded();
+                },
+                client.read_to_string(&mut replies),
+            );
+            served.unwrap();
+            read.unwrap();
+            assert!(replies.contains("a1 OK"), "got {replies:?}");
+            assert!(replies.contains("\"INBOX\""), "got {replies:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_is_sent_away_when_its_folders_do_not_come() {
+        let mut reader = BufReader::new(&b"a1 LOGIN user pass\r\na2 LIST \"\" \"*\"\r\n"[..]);
+        let (mut writer, mut client) = tokio::io::duplex(1024);
+        let backend = Arc::new(NoopBackend::default());
+        let mut session = ImapSession::new(MailStore::new(), backend, None, None);
+        let (_tx, mut store_watch) = watch::channel(0u64);
+
+        run_connection_loop(&mut reader, &mut writer, &mut session, &mut store_watch)
+            .await
+            .unwrap();
+
+        // No tagged NO: a client takes it for a wrong password.
+        let mut replies = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.read_to_string(&mut replies),
+        )
+        .await
+        .expect("the connection should be closed")
+        .unwrap();
+        assert_eq!(
+            replies,
+            "* BYE [UNAVAILABLE] Mailbox still loading, try again later\r\n"
+        );
+    }
+
     #[tokio::test]
     async fn connection_loop_ends_quietly_when_client_vanishes_after_login() {
         // Mirrors the scenario that used to log a false-alarm ERROR: a client
@@ -691,7 +781,7 @@ mod tests {
         let reader = ScriptedReader { script };
         let mut reader = BufReader::new(reader);
         let mut writer = tokio::io::sink();
-        let store = MailStore::new();
+        let store = loaded_store();
         let (_watch_tx, mut store_watch) = watch::channel(0u64);
         let mut session = ImapSession::new(store, Arc::new(NoopBackend::default()), None, None);
 
@@ -718,12 +808,8 @@ mod tests {
         let mut reader = BufReader::new(ScriptedReader { script });
         let mut writer = tokio::io::sink();
         let (_watch_tx, mut store_watch) = watch::channel(0u64);
-        let mut session = ImapSession::new(
-            MailStore::new(),
-            Arc::new(NoopBackend::default()),
-            None,
-            None,
-        );
+        let mut session =
+            ImapSession::new(loaded_store(), Arc::new(NoopBackend::default()), None, None);
 
         let result =
             run_connection_loop(&mut reader, &mut writer, &mut session, &mut store_watch).await;
@@ -748,12 +834,8 @@ mod tests {
         let mut reader = BufReader::new(ScriptedReader { script });
         let mut writer = tokio::io::sink();
         let (_watch_tx, mut store_watch) = watch::channel(0u64);
-        let mut session = ImapSession::new(
-            MailStore::new(),
-            Arc::new(NoopBackend::default()),
-            None,
-            None,
-        );
+        let mut session =
+            ImapSession::new(loaded_store(), Arc::new(NoopBackend::default()), None, None);
 
         let result =
             run_connection_loop(&mut reader, &mut writer, &mut session, &mut store_watch).await;
@@ -831,12 +913,8 @@ mod tests {
         let mut reader = BufReader::new(ScriptedReader { script });
         let mut writer = tokio::io::sink();
         let (_watch_tx, mut store_watch) = watch::channel(0u64);
-        let mut session = ImapSession::new(
-            MailStore::new(),
-            Arc::new(NoopBackend::default()),
-            None,
-            None,
-        );
+        let mut session =
+            ImapSession::new(loaded_store(), Arc::new(NoopBackend::default()), None, None);
 
         run_connection_loop(&mut reader, &mut writer, &mut session, &mut store_watch)
             .await
@@ -1219,7 +1297,7 @@ mod tests {
     #[tokio::test]
     async fn fetched_mail_content_never_reaches_the_debug_log() {
         crate::net::log_capture::install();
-        let store = MailStore::new();
+        let store = loaded_store();
         store
             .set_folder_list(vec![FolderInfo {
                 id: "inbox".into(),

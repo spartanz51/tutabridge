@@ -97,6 +97,8 @@ pub struct MailStore {
     body_fetch_cooldown: Mutex<HashMap<String, Instant>>,
     /// Bounded LRU of rendered bodies (see [`crate::body_cache`]).
     bodies: crate::body_cache::BodyCache,
+    /// Set by the syncer once the folder list and the cached mails are here.
+    loaded: watch::Sender<bool>,
 }
 
 impl MailStore {
@@ -112,7 +114,18 @@ impl MailStore {
             gen_counter: std::sync::atomic::AtomicU64::new(0),
             body_fetch_cooldown: Mutex::new(HashMap::new()),
             bodies: crate::body_cache::BodyCache::new(),
+            loaded: watch::channel(false).0,
         })
+    }
+
+    pub(crate) fn set_loaded(&self) {
+        self.loaded.send_replace(true);
+    }
+
+    /// Wait until the folder list and the cached mails are in memory. Before
+    /// that, the account looks empty.
+    pub(crate) async fn loaded(&self) {
+        let _ = self.loaded.subscribe().wait_for(|loaded| *loaded).await;
     }
 
     /// The bounded body cache. Wire the disk fallback once at startup with
@@ -551,13 +564,18 @@ pub async fn run_syncer(
     // body is re-read from the encrypted `.eml.enc` on first use.
     store.bodies().set_local_store(local_store.clone());
 
-    // Fetch the folder list first; everything is keyed off it.
-    let (folders, folders_complete) = match retry(|| backend.folders_for_sync()).await {
-        Ok(listing) => (listing.items, listing.complete),
-        Err(e) => {
-            warn!("Could not load folder list: {e}");
-            (Vec::new(), false)
-        }
+    // Fetch the folder list first; everything is keyed off it. Ask until Tuta
+    // gives it: without folders there is no mailbox to serve.
+    let mut delay = Duration::ZERO;
+    let (folders, folders_complete) = loop {
+        let error = match backend.folders_for_sync().await {
+            Ok(listing) if !listing.items.is_empty() => break (listing.items, listing.complete),
+            Ok(_) => "no folder in it".to_string(),
+            Err(e) => e,
+        };
+        delay = backoff(delay);
+        warn!("Could not load folder list, retrying in {delay:?}: {error}");
+        tokio::time::sleep(delay).await;
     };
     publish_folder_list(&store, &local_store, folders.clone()).await;
 
@@ -571,6 +589,9 @@ pub async fn run_syncer(
             Err(e) => warn!("Failed to load cache for {}: {}", folder.imap_path, e),
         }
     }
+    // Mail clients can be served. They do not wait for the full sync below,
+    // which can take many minutes.
+    store.set_loaded();
 
     // We run a one-shot full **metadata** sync (the whole mail list of every
     // folder) when either:

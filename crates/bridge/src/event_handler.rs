@@ -415,7 +415,7 @@ async fn apply_batch(
     // Snapshot the folder list once; the delta path matches events to
     // folders by `entries_list_id`.
     let folders = store.list_folders().await;
-    // Startup can release the handler with no folders after a failed listing.
+    // A syncer that ended early can release the handler with no folders.
     // In that case even an inbox arrival would look like an unsupported folder.
     if folders.is_empty()
         && (!mail_set_entry_creates.is_empty() || !mail_set_entry_deletes.is_empty())
@@ -1281,6 +1281,8 @@ mod startup_tests {
         archive: Option<Vec<Mail>>,
         broken_folder: bool,
         empty_folders: bool,
+        /// How many times the folder list fails before it is given.
+        failed_folder_lists: std::sync::atomic::AtomicUsize,
         mail_not_found: bool,
         partial_reads: usize,
         inbox_reads: Arc<std::sync::atomic::AtomicUsize>,
@@ -1345,6 +1347,12 @@ mod startup_tests {
             ))
         }
         async fn list_folders(&self) -> Result<Vec<FolderInfo>, String> {
+            let failures = &self.failed_folder_lists;
+            let left = failures.load(std::sync::atomic::Ordering::Relaxed);
+            if left > 0 {
+                failures.store(left - 1, std::sync::atomic::Ordering::Relaxed);
+                return Err("offline".into());
+            }
             if self.empty_folders {
                 return Ok(vec![]);
             }
@@ -1889,6 +1897,34 @@ mod startup_tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::join!(syncer, handler);
+    }
+
+    /// Mail clients are served once the cached mails are in memory. They wait
+    /// for a folder list that Tuta is slow to give, not for the full sync.
+    #[tokio::test(start_paused = true)]
+    async fn the_mailbox_is_served_once_the_cached_mails_are_loaded() {
+        let ls = cache_of_a_previous_run();
+        ls.begin_full_sync().unwrap();
+        let store = MailStore::new();
+        let backend = OfflineBackend {
+            failed_folder_lists: 6.into(),
+            ..Default::default()
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (startup_tx, startup_rx) = watch::channel(false);
+        let syncer = tokio::spawn(run_syncer(
+            store.clone(),
+            ls,
+            Arc::new(backend),
+            1,
+            startup_tx,
+            shutdown_rx,
+        ));
+
+        store.loaded().await;
+        assert_eq!(store.folder_count(FOLDER).await, CACHED + 1);
+        assert!(!*startup_rx.borrow(), "the full sync was waited for");
+        syncer.abort();
     }
 
     /// A syncer that ends before signalling (it only does on shutdown) must
