@@ -88,6 +88,7 @@ pub struct BridgeStats {
 pub struct BridgeHandle {
     session_store: Option<SessionStore>,
     status: Arc<RwLock<BridgeStatus>>,
+    can_retry_start: bool,
     shutdown_tx: Option<oneshot::Sender<()>>,
     log_tx: broadcast::Sender<String>,
     /// Fires whenever something `stats()` would surface has changed —
@@ -119,6 +120,7 @@ impl BridgeHandle {
         Self {
             session_store: None,
             status: Arc::new(RwLock::new(BridgeStatus::Stopped)),
+            can_retry_start: false,
             shutdown_tx: None,
             log_tx,
             stats_dirty_tx,
@@ -147,6 +149,12 @@ impl BridgeHandle {
     /// Surface a pre-start failure in the bridge log stream and status.
     pub async fn fail_start(&self, msg: String) -> String {
         self.start_failed(msg).await
+    }
+
+    /// The last start failed only because Tuta was out of reach: the same
+    /// start can work later.
+    pub fn can_retry_start(&self) -> bool {
+        self.can_retry_start
     }
 
     /// The logged-in backend + local cache, available while the bridge is
@@ -246,6 +254,7 @@ impl BridgeHandle {
         }
 
         *self.status.write().await = BridgeStatus::Starting;
+        self.can_retry_start = false;
         self.emit_log("TutaBridge starting...");
 
         if let Err(msg) = config.validate_ports() {
@@ -315,7 +324,10 @@ impl BridgeHandle {
         .await
         {
             Ok(s) => s,
-            Err(e) => return Err(self.start_failed(format!("Login failed: {e}")).await),
+            Err(e) => {
+                self.can_retry_start = e.is::<tuta::ResumeLater>();
+                return Err(self.start_failed(format!("Login failed: {e}")).await);
+            }
         };
         self.emit_log(&format!("Logged in as {}", config.email));
 

@@ -87,6 +87,24 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
+/// After a start without the window, the tray is the way to open it. Show the
+/// window when there is none. At login the desktop may bring its tray up a
+/// little after this app starts.
+pub async fn show_window_without_tray(app: &AppHandle) {
+    if app.tray_by_id(TRAY_ID).is_some() {
+        for _ in 0..15 {
+            if matches!(
+                tauri::async_runtime::spawn_blocking(tray_host_available).await,
+                Ok(true)
+            ) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+    show_main_window(app);
+}
+
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     if window.label() != "main" || window.app_handle().tray_by_id(TRAY_ID).is_none() {
         return;
