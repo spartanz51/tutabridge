@@ -927,15 +927,23 @@ impl ImapSession {
                 .collect();
             let count = ids.len();
             if count > 0 {
-                self.backend.set_unread_status(ids, !seen).await?;
-                for &i in indices {
-                    self.mails[i].mail.unread = !seen;
+                match self.backend.set_unread_status(ids, !seen).await {
+                    Ok(()) => {
+                        for &i in indices {
+                            self.mails[i].mail.unread = !seen;
+                        }
+                        self.report(ActivityEvent::MarkedRead {
+                            client: self.session_id,
+                            count,
+                            read: seen,
+                        });
+                    }
+                    Err(e) if flags.deleted == Some(true) => return Err(e),
+                    // Clients set \Seen by themselves when a mail is opened, and
+                    // Thunderbird shows an alert on NO. The FETCH reply already
+                    // reports the unchanged flags.
+                    Err(e) => log::warn!("Failed to update read status on server: {e}"),
                 }
-                self.report(ActivityEvent::MarkedRead {
-                    client: self.session_id,
-                    count,
-                    read: seen,
-                });
             }
         }
         if flags.deleted == Some(true) {
@@ -5389,11 +5397,31 @@ pub(crate) mod tests {
         s.handle_command(r"b UID STORE 1 +FLAGS.SILENT (\Deleted)")
             .await;
         *backend.fail_seen.lock().unwrap() = true;
-        for args in [r"1 FLAGS (\Seen)", r"2 +FLAGS (\Seen \Deleted)"] {
-            assert!(s.handle_command(&format!("c UID STORE {args}")).await[0].starts_with("c NO"));
-        }
-        s.handle_command("d EXPUNGE").await;
+        // Replacing the flags still cancels the mark.
+        let r = s.handle_command(r"c UID STORE 1 FLAGS (\Seen)").await;
+        assert_eq!(r.last().unwrap(), "c OK UID STORE completed\r\n");
+        let r = s
+            .handle_command(r"d UID STORE 2 +FLAGS (\Seen \Deleted)")
+            .await;
+        assert_eq!(r, ["d NO UID STORE failed\r\n"]);
+        s.handle_command("e EXPUNGE").await;
         assert!(backend.trashed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn store_seen_refused_by_tuta_answers_ok_with_the_unchanged_flags() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend.clone()).await;
+        s.handle_command("a SELECT INBOX").await;
+        s.handle_command(r"b UID STORE 1 -FLAGS (\Seen)").await;
+        *backend.fail_seen.lock().unwrap() = true;
+        assert_eq!(
+            s.handle_command(r"c UID STORE 1 +FLAGS (\Seen)").await,
+            [
+                "* 1 FETCH (UID 1 FLAGS ())\r\n",
+                "c OK UID STORE completed\r\n"
+            ]
+        );
     }
 
     #[tokio::test]
