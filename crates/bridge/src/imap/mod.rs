@@ -564,7 +564,7 @@ mod tests {
             unimplemented!()
         }
         async fn trash_mails(&self, _ids: Vec<IdTupleGenerated>) -> Result<(), String> {
-            unimplemented!()
+            Ok(())
         }
         async fn delete_mails(
             &self,
