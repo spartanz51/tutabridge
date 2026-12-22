@@ -145,7 +145,9 @@ pub(crate) mod log_capture {
 /// * a failed `accept()` is logged and retried after a short backoff instead of
 ///   returning, so a transient OS error cannot take the listener down;
 /// * at most `max_conns` connections run at once — the loop waits for a free
-///   slot before accepting the next, applying backpressure.
+///   slot before accepting the next, applying backpressure;
+/// * dropping the loop closes the open connections. A client left on a stopped
+///   server would keep its access and never see a new mail.
 pub(crate) async fn accept_loop<F, Fut>(
     listener: TcpListener,
     label: &str,
@@ -156,6 +158,7 @@ pub(crate) async fn accept_loop<F, Fut>(
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let sem = Arc::new(Semaphore::new(max_conns));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         // Reserve a slot before accepting, so we never run more than
         // `max_conns` connections concurrently.
@@ -167,7 +170,8 @@ pub(crate) async fn accept_loop<F, Fut>(
             Ok((stream, addr)) => {
                 debug!("{label} connection from {addr}");
                 let fut = handle(stream, addr);
-                tokio::spawn(async move {
+                while connections.try_join_next().is_some() {} // forget the ended ones
+                connections.spawn(async move {
                     let _permit = permit; // released when the connection ends
                     fut.await;
                 });
@@ -185,7 +189,7 @@ pub(crate) async fn accept_loop<F, Fut>(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn tls_alerts_and_internal_errors_are_not_silenced() {
@@ -397,6 +401,33 @@ mod tests {
         assert!(
             third.is_err(),
             "a third connection started despite the cap of 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_connections_end_with_the_loop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(accept_loop(listener, "TEST", 4, |mut s, _| async move {
+            let mut byte = [0u8; 1];
+            while s.read_exact(&mut byte).await.is_ok() {
+                s.write_all(&byte).await.unwrap();
+            }
+        }));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        client.write_all(b"a").await.unwrap();
+        client.read_exact(&mut byte).await.unwrap();
+
+        server.abort();
+        let _ = server.await;
+
+        // Closed or reset, depending on the system: either way, no answer.
+        let _ = client.write_all(b"b").await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut byte));
+        assert!(
+            answer.await.expect("the connection is closed").is_err(),
+            "a stopped server still answers"
         );
     }
 }
