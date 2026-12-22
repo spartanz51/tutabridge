@@ -161,6 +161,11 @@ On Linux, the desktop must support AppIndicator/StatusNotifier icons.
 GNOME may need the AppIndicator extension. If no tray host is available,
 closing the window exits normally instead of leaving an inaccessible app.
 
+To have the bridge ready when you log in to your computer, turn on **Start
+TutaBridge when I log in** in the settings. The app then starts in the tray
+and connects by itself. The window opens only if you have to sign in, if the
+bridge cannot start, or if the desktop has no tray.
+
 1. **Open TutaBridge** and sign in with your Tuta address. Password and 2FA are
    asked on the first run only; the session is saved to your OS keychain
    afterwards.

@@ -41,6 +41,7 @@ export function ConfigPanel({
   const [mcpCopied, setMcpCopied] = useState(false);
   const [saved, setSaved] = useState(false);
   const [autoUpdate, setAutoUpdate] = useState(true);
+  const [startAtLogin, setStartAtLogin] = useState(false);
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [available, setAvailable] = useState<UpdateInfo | null>(null);
@@ -60,11 +61,18 @@ export function ConfigPanel({
     }
   }, [config]);
 
+  // The system holds this one, not the config file.
+  useEffect(() => {
+    invoke<boolean>("get_start_at_login")
+      .then(setStartAtLogin)
+      .catch((e) => setSaveError(String(e)));
+  }, []);
+
   // A refused save describes the values as they were; editing any of them
   // makes that message stale.
   useEffect(() => {
     setSaveError(null);
-  }, [email, imapPort, smtpPort, apiUrl, syncLimit, fetchAll, mcpPermission, mcpPort, autoUpdate]);
+  }, [email, imapPort, smtpPort, apiUrl, syncLimit, fetchAll, mcpPermission, mcpPort, autoUpdate, startAtLogin]);
 
   const isRunning = status === "Running" || status === "Starting";
 
@@ -104,6 +112,7 @@ export function ConfigPanel({
         mcp_port: mcpPort,
         auto_update: autoUpdate,
       });
+      await invoke("set_start_at_login", { enabled: startAtLogin });
     } catch (e) {
       setSaveError(String(e));
       return;
@@ -226,6 +235,20 @@ export function ConfigPanel({
                 value={apiUrl}
                 onChange={(e) => setApiUrl(e.target.value)}
               />
+            </div>
+            <div className="form-group">
+              <label className="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={startAtLogin}
+                  onChange={(e) => setStartAtLogin(e.target.checked)}
+                />
+                <span>Start TutaBridge when I log in</span>
+              </label>
+              <small className="field-hint">
+                It starts in the tray (the menu bar on macOS), without opening
+                this window.
+              </small>
             </div>
           </>
         )}

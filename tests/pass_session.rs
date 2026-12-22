@@ -275,6 +275,22 @@ fn pass_probe() {
                 "reject the context before accessing secrets"
             );
         }
+        "offline" => {
+            // A well-formed token: the resume gets as far as the network.
+            let session = SESSION.replace("secret-token-must-not-be-logged", &"A".repeat(48));
+            std::fs::write(root.join("session"), session).unwrap();
+            let cfg = Config {
+                api_url: "http://127.0.0.1:1".into(),
+                ..cfg
+            };
+            let store = SessionStore::new(&cfg);
+            let error = runtime
+                .block_on(tuta::login_with_2fa(&cfg, &store, None, None))
+                .err()
+                .expect("Tuta is out of reach");
+            assert!(error.is::<tuta::ResumeLater>(), "{error}");
+            assert!(runtime.block_on(store.load()).unwrap().is_some());
+        }
         "save" | "save-error" => {
             let credentials = credentials();
             if scenario == "save-error" {
@@ -403,6 +419,11 @@ fn corrupt_session_can_be_replaced_only_after_explicit_login() {
 #[test]
 fn login_preserves_the_storage_error_type() {
     run_probe("login-error");
+}
+
+#[test]
+fn login_without_network_keeps_the_session_and_can_be_tried_later() {
+    run_probe("offline");
 }
 
 #[test]

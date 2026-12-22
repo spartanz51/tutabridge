@@ -1456,6 +1456,12 @@ pub enum ResumeError {
     Transient,
 }
 
+/// Tuta could not be reached, or could not answer. The saved session is still
+/// good, so the same start can work later.
+#[derive(Debug, thiserror::Error)]
+#[error("Could not resume the saved session ({0}); it was kept, try again later.")]
+pub struct ResumeLater(String);
+
 fn accept_session_save(
     policy: PersistencePolicy,
     result: Result<(), crate::session_store::SessionStoreError>,
@@ -1576,10 +1582,7 @@ pub async fn login_with_persistence(
                     if persistence == PersistencePolicy::PreserveExistingRequired {
                         return Err(ResumeError::Transient.into());
                     }
-                    return Err(format!(
-                        "Could not resume the saved session ({e}); it was kept, try again later."
-                    )
-                    .into());
+                    return Err(ResumeLater(e.to_string()).into());
                 }
             },
         }
