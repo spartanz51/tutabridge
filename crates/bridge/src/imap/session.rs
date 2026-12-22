@@ -948,8 +948,50 @@ impl ImapSession {
         }
         if flags.deleted == Some(true) {
             self.set_deleted(indices, true)?;
+            if let Err(e) = self.trash_marked(indices).await {
+                // Answer NO without the mark: the client shows the mail again
+                // rather than hiding one that is still in the folder.
+                self.set_deleted(indices, false)?;
+                return Err(e);
+            }
         }
         Ok(())
+    }
+
+    /// Clients hide a mail as soon as it is marked and may expunge it days
+    /// later, or never, so move it to Trash now. In Trash and Spam only an
+    /// expunge deletes, because it is for good.
+    async fn trash_marked(&self, indices: &[usize]) -> Result<(), String> {
+        let in_bin = self
+            .selected_folder
+            .as_ref()
+            .is_some_and(|f| matches!(f.kind, MailSetKind::Trash | MailSetKind::Spam));
+        let ids = self.ids_still_here(indices)?;
+        if in_bin || ids.is_empty() {
+            return Ok(());
+        }
+        let count = ids.len();
+        self.backend
+            .trash_mails(ids)
+            .await
+            .map_err(|e| format!("trash: {e}"))?;
+        lock_recover(&self.deletions.trashed).extend(indices.iter().map(|&i| self.mails[i].uid));
+        self.report(ActivityEvent::Deleted {
+            client: self.session_id,
+            count,
+        });
+        Ok(())
+    }
+
+    /// The ids of these mails, without those already moved to Trash.
+    fn ids_still_here(&self, indices: &[usize]) -> Result<Vec<tutasdk::IdTupleGenerated>, String> {
+        let trashed = lock_recover(&self.deletions.trashed);
+        indices
+            .iter()
+            .map(|&i| &self.mails[i])
+            .filter(|m| !trashed.contains(&m.uid))
+            .map(|m| m.mail._id.clone().ok_or_else(|| "missing mail id".into()))
+            .collect()
     }
 
     fn set_deleted(&self, indices: &[usize], deleted: bool) -> Result<(), String> {
@@ -1133,11 +1175,7 @@ impl ImapSession {
                 .map(|(i, _)| i)
                 .collect()
         };
-        let deleted_ids: Vec<_> = indices
-            .iter()
-            .map(|&i| self.mails[i].mail._id.clone().ok_or("missing mail id"))
-            .collect::<Result<_, _>>()?;
-
+        let deleted_ids = self.ids_still_here(&indices)?;
         let deleted_count = deleted_ids.len();
         if !deleted_ids.is_empty() {
             // Trash and Spam are where Tuta deletes permanently; anywhere else
@@ -1160,8 +1198,8 @@ impl ImapSession {
                 client: self.session_id,
                 count: deleted_count,
             });
-            self.clear_removed_marks(&indices);
         }
+        self.clear_removed_marks(&indices);
 
         let mut responses = Vec::new();
         for (removed, i) in indices.into_iter().enumerate() {
@@ -1248,7 +1286,7 @@ impl ImapSession {
     /// COPY is refused, with one exception: UID COPY to Trash, answered OK
     /// without touching the mail. Geary and its forks never send MOVE: they
     /// delete with UID COPY to Trash, flag \Deleted, UID EXPUNGE, and that
-    /// expunge is what sends the mail to Trash. Refused from Trash and Spam,
+    /// flag is what sends the mail to Trash. Refused from Trash and Spam,
     /// where an expunge deletes for good and the mail would be lost.
     async fn cmd_copy(&self, tag: &str, args: &str, uid_mode: bool) -> Vec<String> {
         if self.state != State::Selected {
@@ -3898,8 +3936,6 @@ pub(crate) mod tests {
             Ok(())
         }
         async fn trash_mails(&self, mail_ids: Vec<IdTupleGenerated>) -> Result<(), String> {
-            // Let a concurrent CLOSE run before this call returns.
-            tokio::task::yield_now().await;
             if *self.fail_expunge.lock().unwrap() {
                 return Err("server unavailable".into());
             }
@@ -3911,6 +3947,8 @@ pub(crate) mod tests {
             mail_ids: Vec<IdTupleGenerated>,
             folder: &FolderInfo,
         ) -> Result<(), String> {
+            // Let a concurrent CLOSE run before this call returns.
+            tokio::task::yield_now().await;
             if *self.fail_expunge.lock().unwrap() {
                 return Err("server unavailable".into());
             }
@@ -4273,7 +4311,6 @@ pub(crate) mod tests {
         for (id, kind, path, special_use) in [
             ("trash", MailSetKind::Trash, "Trash", "\\Trash"),
             ("spam", MailSetKind::Spam, "Spam", "\\Junk"),
-            ("inbox", MailSetKind::Inbox, "INBOX", "\\Inbox"),
         ] {
             let backend = Arc::new(MockBackend::with_mails(vec![
                 make_mail("m1", "Mail 1", false),
@@ -5335,8 +5372,88 @@ pub(crate) mod tests {
         session
     }
 
+    /// The same three mails, in Trash: a mark there waits for an expunge.
+    async fn three_in_trash(backend: Arc<MockBackend>) -> ImapSession {
+        let s = inbox_and_trash(backend).await;
+        let mails = s.store.get_folder("inbox").await;
+        s.store.set_folder("trash", mails).await;
+        s
+    }
+
+    fn trash_folder() -> FolderInfo {
+        FolderInfo {
+            id: "trash".into(),
+            kind: MailSetKind::Trash,
+            imap_path: "Trash".into(),
+            ..inbox_folder()
+        }
+    }
+
+    fn deleted_for_good(backend: &MockBackend) -> Vec<String> {
+        let calls = backend.deleted.lock().unwrap();
+        calls.iter().flat_map(|(list, _)| ids(list)).collect()
+    }
+
     fn ids(list: &[IdTupleGenerated]) -> Vec<String> {
         list.iter().map(|id| id.element_id.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_marked_mail_goes_to_trash_once() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend.clone()).await;
+        let trashed = || ids(&backend.trashed.lock().unwrap());
+        s.handle_command("a SELECT INBOX").await;
+        let r = s
+            .handle_command(r"b UID STORE 1 +FLAGS (\Seen \Deleted)")
+            .await;
+        assert!(r[0].contains(r"\Deleted"), "{r:?}");
+        assert_eq!(trashed(), ["m1"]);
+        s.handle_command(r"c UID STORE 1:2 +FLAGS.SILENT (\Deleted)")
+            .await;
+        assert_eq!(trashed(), ["m1", "m2"]);
+        // Taking the mark back later does not bring the mail back.
+        let r = s
+            .handle_command(r"d UID STORE 2 -FLAGS.SILENT (\Deleted)")
+            .await;
+        assert_eq!(r, ["d OK UID STORE completed\r\n"]);
+        assert_eq!(
+            s.handle_command("e EXPUNGE").await,
+            ["* 1 EXPUNGE\r\n", "e OK EXPUNGE completed\r\n"]
+        );
+        assert_eq!(trashed(), ["m1", "m2"]);
+        assert!(backend.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mail_that_cannot_go_to_trash_is_not_marked() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend.clone()).await;
+        s.handle_command("a SELECT INBOX").await;
+        *backend.fail_expunge.lock().unwrap() = true;
+        let r = s.handle_command(r"b UID STORE 1 +FLAGS (\Deleted)").await;
+        assert_eq!(r, ["b NO UID STORE failed\r\n"]);
+        assert_eq!(
+            s.handle_command("c UID FETCH 1 FLAGS").await[0],
+            "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n"
+        );
+        *backend.fail_expunge.lock().unwrap() = false;
+        s.handle_command("d EXPUNGE").await;
+        assert!(backend.trashed.lock().unwrap().is_empty());
+        s.handle_command(r"e UID STORE 1 +FLAGS (\Deleted)").await;
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1"]);
+    }
+
+    /// A mark read back from disk does not say whether Tuta moved the mail.
+    #[tokio::test]
+    async fn an_expunge_asks_for_trash_again_after_a_restart() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_and_trash(backend.clone()).await;
+        let marks = s.store.imap_deletions("inbox", None).await.unwrap();
+        marks.uids.lock().unwrap().insert(1);
+        s.handle_command("a SELECT INBOX").await;
+        s.handle_command("b EXPUNGE").await;
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1"]);
     }
 
     #[tokio::test]
@@ -5392,8 +5509,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn store_flags_failed_seen_update_does_not_arm_a_deletion() {
         let backend = Arc::new(MockBackend::new());
-        let mut s = inbox_and_trash(backend.clone()).await;
-        s.handle_command("a SELECT INBOX").await;
+        let mut s = three_in_trash(backend.clone()).await;
+        s.handle_command("a SELECT Trash").await;
         s.handle_command(r"b UID STORE 1 +FLAGS.SILENT (\Deleted)")
             .await;
         *backend.fail_seen.lock().unwrap() = true;
@@ -5405,7 +5522,7 @@ pub(crate) mod tests {
             .await;
         assert_eq!(r, ["d NO UID STORE failed\r\n"]);
         s.handle_command("e EXPUNGE").await;
-        assert!(backend.trashed.lock().unwrap().is_empty());
+        assert!(backend.deleted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -5454,11 +5571,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn expunge_rechecks_marks_across_connections_and_reselection() {
         let backend = Arc::new(MockBackend::new());
-        let mut a = inbox_and_trash(backend.clone()).await;
+        let mut a = three_in_trash(backend.clone()).await;
         let mut b = ImapSession::new(a.store.clone(), backend.clone(), None, None);
         b.handle_command("a LOGIN u p").await;
-        a.handle_command("a SELECT INBOX").await;
-        b.handle_command("b SELECT INBOX").await;
+        a.handle_command("a SELECT Trash").await;
+        b.handle_command("b SELECT Trash").await;
         a.handle_command(r"c UID STORE 1:2 +FLAGS.SILENT (\Deleted)")
             .await;
         assert_eq!(
@@ -5466,7 +5583,7 @@ pub(crate) mod tests {
             "* SEARCH 1 2\r\n"
         );
         a.handle_command("e UNSELECT").await;
-        a.handle_command("f SELECT INBOX").await;
+        a.handle_command("f SELECT Trash").await;
         assert!(a.handle_command("g UID FETCH 1 FLAGS").await[0].contains(r"\Deleted"));
         b.handle_command(r"h UID STORE 1 -FLAGS.SILENT (\Deleted)")
             .await;
@@ -5474,7 +5591,7 @@ pub(crate) mod tests {
             tokio::join!(a.handle_command("i EXPUNGE"), b.handle_command("j CLOSE"));
         assert!(expunge.last().unwrap().starts_with("i OK"));
         assert!(close.last().unwrap().starts_with("j OK"));
-        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m2"]);
+        assert_eq!(deleted_for_good(&backend), ["m2"]);
     }
 
     #[tokio::test]
@@ -5504,16 +5621,16 @@ pub(crate) mod tests {
         for step in 0..3 {
             let local = open_cache(&dir);
             let store = MailStore::new();
-            store.set_folder_list(vec![inbox_folder()]).await;
-            crate::sync::load_cached_folder(&store, &local, &inbox_folder())
+            store.set_folder_list(vec![trash_folder()]).await;
+            crate::sync::load_cached_folder(&store, &local, &trash_folder())
                 .await
                 .unwrap();
-            crate::sync::sync_folder(&store, &local, &*backend, &inbox_folder())
+            crate::sync::sync_folder(&store, &local, &*backend, &trash_folder())
                 .await
                 .unwrap();
             let mut s = ImapSession::new(store, backend.clone(), None, Some(local.clone()));
             s.handle_command("a LOGIN u p").await;
-            s.handle_command("b SELECT INBOX").await;
+            s.handle_command("b SELECT Trash").await;
             if step == 0 {
                 s.handle_command(r"c UID STORE 1 +FLAGS.SILENT (\Deleted)")
                     .await;
@@ -5523,9 +5640,9 @@ pub(crate) mod tests {
                 *backend.fail_expunge.lock().unwrap() = step == 1;
                 s.handle_command("d CLOSE").await;
             }
-            assert_eq!(local.deleted_uids("inbox").unwrap().contains(&1), step < 2);
+            assert_eq!(local.deleted_uids("trash").unwrap().contains(&1), step < 2);
         }
-        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m"]);
+        assert_eq!(deleted_for_good(&backend), ["m"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5537,25 +5654,25 @@ pub(crate) mod tests {
             "m", "subject", true,
         )]));
         let store = MailStore::new();
-        store.set_folder_list(vec![inbox_folder()]).await;
-        crate::sync::sync_folder(&store, &local, &*backend, &inbox_folder())
+        store.set_folder_list(vec![trash_folder()]).await;
+        crate::sync::sync_folder(&store, &local, &*backend, &trash_folder())
             .await
             .unwrap();
         let mut s = ImapSession::new(store, backend.clone(), None, Some(local.clone()));
         s.handle_command("a LOGIN u p").await;
-        s.handle_command("b SELECT INBOX").await;
+        s.handle_command("b SELECT Trash").await;
         s.handle_command(r"c UID STORE 1 +FLAGS.SILENT (\Deleted)")
             .await;
-        assert!(local.deleted_uids("inbox").unwrap().contains(&1));
+        assert!(local.deleted_uids("trash").unwrap().contains(&1));
         // The event reached disk while this selection still shows the old UID.
-        let mut m = local.load_folder_metadata("inbox").unwrap().remove(0);
+        let mut m = local.load_folder_metadata("trash").unwrap().remove(0);
         m.folder_id = "archive".into();
         local.upsert_mail_metadata(&m).unwrap();
         assert_eq!(
             s.handle_command("d EXPUNGE").await,
             ["d OK EXPUNGE completed\r\n"]
         );
-        assert!(backend.trashed.lock().unwrap().is_empty());
+        assert!(backend.deleted.lock().unwrap().is_empty());
         assert!(s
             .handle_command(r"e UID STORE 1 +FLAGS.SILENT (\Deleted)")
             .await[0]
@@ -5583,9 +5700,9 @@ pub(crate) mod tests {
 
     /// Convey deletes as Geary does: UID COPY to Trash, flag \Deleted, UID
     /// EXPUNGE (#135), in lower case as its log shows. The copy changes
-    /// nothing; the expunge sends the mail to Trash.
+    /// nothing; the flag sends the mail to Trash, once.
     #[tokio::test]
-    async fn convey_delete_sends_the_mail_to_trash_at_the_expunge() {
+    async fn convey_delete_sends_the_mail_to_trash_once() {
         let backend = Arc::new(MockBackend::new());
         let mut session = inbox_and_trash(backend.clone()).await;
         session.handle_command("b SELECT INBOX").await;
@@ -5599,6 +5716,7 @@ pub(crate) mod tests {
             .handle_command("a015 uid store 2 +FLAGS.SILENT (\\Deleted)")
             .await;
         assert_eq!(r, vec!["a015 OK UID STORE completed\r\n"]);
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m2"]);
         let r = session.handle_command("a016 uid expunge 2").await;
         assert_eq!(
             r,
@@ -5692,8 +5810,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn uid_expunge_removes_only_the_flagged_mails_it_names() {
         let backend = Arc::new(MockBackend::new());
-        let mut session = inbox_and_trash(backend.clone()).await;
-        session.handle_command("b SELECT INBOX").await;
+        let mut session = three_in_trash(backend.clone()).await;
+        session.handle_command("b SELECT Trash").await;
         session
             .handle_command("c UID STORE 1,3 +FLAGS (\\Deleted)")
             .await;
@@ -5703,7 +5821,7 @@ pub(crate) mod tests {
             r,
             vec!["* 3 EXPUNGE\r\n", "a015 OK UID EXPUNGE completed\r\n"]
         );
-        assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m3"]);
+        assert_eq!(deleted_for_good(&backend), vec!["m3"]);
 
         let r = session.handle_command("d EXPUNGE").await;
         assert_eq!(r, vec!["* 1 EXPUNGE\r\n", "d OK EXPUNGE completed\r\n"]);
@@ -5758,31 +5876,31 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn close_removes_flagged_mails_unless_examined() {
         let backend = Arc::new(MockBackend::new());
-        let mut session = inbox_and_trash(backend.clone()).await;
+        let mut session = three_in_trash(backend.clone()).await;
         let r = session.handle_command("a CLOSE").await;
         assert!(r[0].starts_with("a NO"), "{r:?}");
         assert_eq!(session.state, State::Authenticated);
 
-        session.handle_command("b SELECT INBOX").await;
+        session.handle_command("b SELECT Trash").await;
         session.handle_command(r"c STORE 2 +FLAGS (\Deleted)").await;
-        session.handle_command("c2 EXAMINE INBOX").await;
+        session.handle_command("c2 EXAMINE Trash").await;
         let r = session.handle_command("d CLOSE").await;
         assert_eq!(r, vec!["d OK CLOSE completed\r\n"]);
-        assert!(backend.trashed.lock().unwrap().is_empty());
+        assert!(backend.deleted.lock().unwrap().is_empty());
 
         // A failed removal still leaves the mailbox, and removes nothing.
-        session.handle_command("e SELECT INBOX").await;
+        session.handle_command("e SELECT Trash").await;
         *backend.fail_expunge.lock().unwrap() = true;
         let r = session.handle_command("g CLOSE").await;
         assert_eq!(r, vec!["g OK CLOSE completed\r\n"]);
         assert_eq!(session.state, State::Authenticated);
-        assert!(backend.trashed.lock().unwrap().is_empty());
+        assert!(backend.deleted.lock().unwrap().is_empty());
 
         *backend.fail_expunge.lock().unwrap() = false;
-        session.handle_command("h SELECT INBOX").await;
+        session.handle_command("h SELECT Trash").await;
         let r = session.handle_command("j CLOSE").await;
         assert_eq!(r, vec!["j OK CLOSE completed\r\n"]);
-        assert_eq!(ids(&backend.trashed.lock().unwrap()), vec!["m2"]);
+        assert_eq!(deleted_for_good(&backend), vec!["m2"]);
         assert_eq!(session.state, State::Authenticated);
     }
 
@@ -5816,17 +5934,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unselect_leaves_without_removing_anything() {
         let backend = Arc::new(MockBackend::new());
-        let mut session = inbox_and_trash(backend.clone()).await;
+        let mut session = three_in_trash(backend.clone()).await;
         let r = session.handle_command("a CAPABILITY").await;
         assert!(r[0].contains(" UNSELECT "), "{r:?}");
         let r = session.handle_command("b UNSELECT").await;
         assert!(r[0].starts_with("b NO"), "{r:?}");
 
-        session.handle_command("c SELECT INBOX").await;
+        session.handle_command("c SELECT Trash").await;
         session.handle_command("d STORE 1 +FLAGS (\\Deleted)").await;
         let r = session.handle_command("e UNSELECT").await;
         assert_eq!(r, vec!["e OK UNSELECT completed\r\n"]);
         assert_eq!(session.state, State::Authenticated);
-        assert!(backend.trashed.lock().unwrap().is_empty());
+        assert!(backend.deleted.lock().unwrap().is_empty());
     }
 }
