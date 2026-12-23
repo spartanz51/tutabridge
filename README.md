@@ -184,10 +184,19 @@ bridge cannot start, or if the desktop has no tray.
 Keep TutaBridge running while you use your mail client. It is the local server
 the client talks to.
 
-**Deleting mail.** A message that your mail client marks as deleted, as
-Thunderbird does on Shift+Delete, goes to the Tuta Trash right away, and you
-can still recover it there. In Trash and Spam it stays until the folder is
-expunged, and is then deleted permanently: in Thunderbird, compact the folder.
+**Deleting mail.** A message that your mail client marks as deleted goes to the
+Tuta Trash right away, and you can still recover it there. In Trash and Spam it
+stays until the folder is expunged, and is then deleted permanently.
+
+**Deleting for good in Thunderbird.** Delete moves a message to Trash.
+Shift+Delete does too, and TutaBridge deletes it permanently five minutes later,
+unless you undo it first (Ctrl+Z, the message then stays in Trash) or TutaBridge
+stops in the meantime. Thunderbird sends the same command, with the same effect,
+for a message that you delete in Trash or move to another account or to Local
+Folders, for the older versions of a draft, and for every message you delete if
+the account is set to "Mark as deleted without moving" or "Delete immediately".
+Do not undo a move to Local Folders after these five minutes: Thunderbird would
+remove the local copy, the only one left.
 
 **mbsync (Maildir)** defaults to STARTTLS, which causes an `unexpected EOF`
 when connecting to TutaBridge. In your `IMAPAccount`, use `Port 1143` and
