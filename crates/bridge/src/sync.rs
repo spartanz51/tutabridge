@@ -57,6 +57,9 @@ pub(crate) struct ImapDeletions {
     /// Marked mails that Tuta already moved to Trash. They stay listed here
     /// until its event arrives. UIDs are never reused.
     pub(crate) trashed: Mutex<HashSet<u32>>,
+    /// Mails that Thunderbird marked, and when. They are deleted for good
+    /// after a delay, unless the mark is taken back.
+    pub(crate) undoable: Mutex<HashMap<u32, tokio::time::Instant>>,
     // Serialize a purge with STORE and MOVE in this mailbox. Fetches and
     // the event bus never wait for the remote operation.
     pub(crate) writer: tokio::sync::Mutex<()>,

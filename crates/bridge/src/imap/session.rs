@@ -17,6 +17,10 @@ use crate::tuta::{FolderInfo, MailBackend};
 use crate::util::lock_recover;
 use tutabridge_tuta::folder_system::MailSetKind;
 
+/// How long Undo can still save a mail that Thunderbird marked, before it is
+/// deleted for good.
+const UNDO_TIME: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 #[derive(Debug, Clone, PartialEq)]
 enum State {
     NotAuthenticated,
@@ -896,6 +900,12 @@ impl ImapSession {
         } else {
             None
         };
+        if flags.deleted == Some(false) {
+            // By UID too: the mail may have left this view for Trash.
+            let shown: Vec<u32> = indices.iter().map(|&i| self.mails[i].uid).collect();
+            lock_recover(&self.deletions.undoable)
+                .retain(|uid, _| !shown.contains(uid) && !(uid_mode && in_uid_set(set, *uid)));
+        }
         if let Err(e) = self.store_flags(&indices, &flags).await {
             log::warn!("{cmd} failed: {e}");
             return vec![format!("{tag} NO {cmd} failed\r\n")];
@@ -959,8 +969,68 @@ impl ImapSession {
                 self.set_deleted(indices, false)?;
                 return Err(e);
             }
+            if self.is_thunderbird() {
+                self.delete_for_good_later(indices).await;
+            }
         }
         Ok(())
+    }
+
+    fn is_thunderbird(&self) -> bool {
+        let name = self.identity.name.as_deref();
+        name.is_some_and(|n| n.eq_ignore_ascii_case("Thunderbird"))
+    }
+
+    /// Thunderbird sends a mail to Trash with MOVE. It marks a mail that has
+    /// to go for good: Shift+Delete, a move to another account, an older
+    /// version of a draft. Wait before deleting it: to undo a move to a local
+    /// folder, Thunderbird deletes the local copy and takes the mark back,
+    /// which would leave no copy at all. If the bridge stops in the meantime,
+    /// the mail stays in Trash.
+    async fn delete_for_good_later(&self, indices: &[usize]) {
+        let bin = match &self.selected_folder {
+            Some(f) if matches!(f.kind, MailSetKind::Trash | MailSetKind::Spam) => Some(f.clone()),
+            _ => {
+                let mut folders = self.store.list_folders().await.into_iter();
+                folders.find(|f| f.kind == MailSetKind::Trash)
+            }
+        };
+        let Some(bin) = bin else { return };
+        let marked: Vec<_> = indices
+            .iter()
+            .filter_map(|&i| Some((self.mails[i].uid, self.mails[i].mail._id.clone()?)))
+            .collect();
+        let now = tokio::time::Instant::now();
+        lock_recover(&self.deletions.undoable).extend(marked.iter().map(|(uid, _)| (*uid, now)));
+
+        let deletions = Arc::downgrade(&self.deletions);
+        let backend = Arc::downgrade(&self.backend);
+        tokio::spawn(async move {
+            tokio::time::sleep(UNDO_TIME).await;
+            let (Some(deletions), Some(backend)) = (deletions.upgrade(), backend.upgrade()) else {
+                return;
+            };
+            let _writer = deletions.writer.lock().await;
+            let mut ids = Vec::new();
+            {
+                let mut undoable = lock_recover(&deletions.undoable);
+                for (uid, id) in marked {
+                    // A later mark has its own delay.
+                    if undoable.get(&uid) == Some(&now) {
+                        undoable.remove(&uid);
+                        ids.push(id);
+                    }
+                }
+            }
+            if ids.is_empty() {
+                return;
+            }
+            let count = ids.len();
+            match backend.delete_mails(ids, &bin).await {
+                Ok(()) => info!("Marked mails deleted for good: {count}"),
+                Err(e) => log::warn!("Marked mails left in {}: {count} ({e})", bin.imap_path),
+            }
+        });
     }
 
     /// Clients hide a mail as soon as it is marked and may expunge it days
@@ -1191,6 +1261,10 @@ impl ImapSession {
                         .delete_mails(deleted_ids, folder)
                         .await
                         .map_err(|e| format!("delete from {}: {e}", folder.imap_path))?;
+                    let mut undoable = lock_recover(&self.deletions.undoable);
+                    for &i in &indices {
+                        undoable.remove(&self.mails[i].uid);
+                    }
                 }
                 _ => {
                     self.backend
@@ -1292,7 +1366,8 @@ impl ImapSession {
     /// without touching the mail. Geary and its forks never send MOVE: they
     /// delete with UID COPY to Trash, flag \Deleted, UID EXPUNGE, and that
     /// flag is what sends the mail to Trash. Refused from Trash and Spam,
-    /// where an expunge deletes for good and the mail would be lost.
+    /// where an expunge deletes for good and the mail would be lost, and to
+    /// Thunderbird, whose flag deletes for good too.
     async fn cmd_copy(&self, tag: &str, args: &str, uid_mode: bool) -> Vec<String> {
         if self.state != State::Selected {
             return vec![format!("{} NO No mailbox selected\r\n", tag)];
@@ -1309,7 +1384,7 @@ impl ImapSession {
             .selected_folder
             .as_ref()
             .is_some_and(|f| matches!(f.kind, MailSetKind::Trash | MailSetKind::Spam));
-        if uid_mode && to_trash && !from_bin && !self.examined {
+        if uid_mode && to_trash && !from_bin && !self.examined && !self.is_thunderbird() {
             if !is_sequence_set(set) {
                 return vec![format!("{} BAD UID COPY needs a valid UID set\r\n", tag)];
             }
@@ -1784,6 +1859,15 @@ fn is_sequence_set(set: &str) -> bool {
             Some((lo, hi)) => bound(lo) && bound(hi),
             None => bound(item),
         })
+}
+
+/// Whether a UID set covers `uid`, even when that mail has left the view.
+fn in_uid_set(set: &str, uid: u32) -> bool {
+    set.split(',').any(|item| {
+        let (a, b) = item.split_once(':').unwrap_or((item, item));
+        let (a, b) = (parse_seq_num(a, u32::MAX), parse_seq_num(b, u32::MAX));
+        (a.min(b)..=a.max(b)).contains(&uid)
+    })
 }
 
 fn parse_seq_num(s: &str, max: u32) -> u32 {
@@ -5479,6 +5563,123 @@ pub(crate) mod tests {
             s.handle_command("e UID FETCH 7 FLAGS").await[0],
             "* 1 FETCH (UID 7 FLAGS ())\r\n"
         );
+    }
+
+    /// The three mails of INBOX, open in a client that gives this name.
+    async fn inbox_in(client: &str, backend: Arc<MockBackend>) -> ImapSession {
+        let mut s = inbox_and_trash(backend).await;
+        s.handle_command(&format!(r#"a ID ("name" "{client}" "version" "1")"#))
+            .await;
+        s.handle_command("a SELECT INBOX").await;
+        s
+    }
+
+    async fn minutes(n: u64) {
+        tokio::time::sleep(std::time::Duration::from_secs(n * 60)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mail_marked_by_thunderbird_is_deleted_for_good_five_minutes_later() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_in("Thunderbird", backend.clone()).await;
+        s.handle_command(r"b UID STORE 1:2 +FLAGS (\Seen \Deleted)")
+            .await;
+        // Sent as well for an older version of a draft.
+        s.handle_command("c UID EXPUNGE 2").await;
+        minutes(4).await;
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1", "m2"]);
+        assert!(deleted_for_good(&backend).is_empty());
+        minutes(2).await;
+        assert_eq!(deleted_for_good(&backend), ["m1", "m2"]);
+        assert_eq!(backend.deleted.lock().unwrap()[0].1, "trash");
+        s.handle_command("d EXPUNGE").await;
+        minutes(6).await;
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1", "m2"]);
+        assert_eq!(deleted_for_good(&backend), ["m1", "m2"]);
+    }
+
+    /// To undo a move to a local folder, Thunderbird deletes the local copy
+    /// and takes the mark back, whether the mail is still listed or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_mark_taken_back_in_time_leaves_the_mail_in_trash() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_in("Thunderbird", backend.clone()).await;
+        s.handle_command(r"b UID STORE 1:3 +FLAGS (\Seen \Deleted)")
+            .await;
+        s.handle_command(r"c UID STORE 1 -FLAGS (\Deleted)").await;
+        s.store.remove_mail_everywhere("m3").await;
+        s.handle_command("d SELECT INBOX").await;
+        assert_eq!(s.mails.len(), 2);
+        s.handle_command(r"e UID STORE 3 -FLAGS (\Deleted)").await;
+        minutes(6).await;
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1", "m2", "m3"]);
+        assert_eq!(deleted_for_good(&backend), ["m2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mail_marked_by_another_client_only_goes_to_trash() {
+        for client in ["Geary", "Thunderbird for Android", ""] {
+            let backend = Arc::new(MockBackend::new());
+            let mut s = inbox_in(client, backend.clone()).await;
+            s.handle_command(r"b UID STORE 1 +FLAGS (\Deleted)").await;
+            minutes(6).await;
+            assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1"], "{client}");
+            assert!(deleted_for_good(&backend).is_empty(), "{client}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mail_marked_by_thunderbird_in_trash_or_spam_is_deleted_there_once() {
+        for (path, id) in [("Trash", "trash"), ("Spam", "spam")] {
+            let backend = Arc::new(MockBackend::new());
+            let mut s = inbox_in("Thunderbird", backend.clone()).await;
+            let mails = s.store.get_folder("inbox").await;
+            s.store.set_folder(id, mails).await;
+            s.handle_command(&format!("a SELECT {path}")).await;
+            s.handle_command(r"b UID STORE 1:3 +FLAGS (\Seen \Deleted)")
+                .await;
+            s.handle_command(r"c UID STORE 1 -FLAGS (\Deleted)").await;
+            s.handle_command("d UID EXPUNGE 2").await;
+            assert_eq!(deleted_for_good(&backend), ["m2"], "{path}");
+            minutes(6).await;
+            assert_eq!(deleted_for_good(&backend), ["m2", "m3"], "{path}");
+            let calls = backend.deleted.lock().unwrap();
+            assert!(calls.iter().all(|(_, from)| from == id), "{path}");
+            assert!(backend.trashed.lock().unwrap().is_empty(), "{path}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn marked_mails_stay_in_trash_if_tuta_refuses_or_the_bridge_stops() {
+        let backend = Arc::new(MockBackend::new());
+        let mut s = inbox_in("Thunderbird", backend.clone()).await;
+        s.handle_command(r"b UID STORE 1 +FLAGS (\Deleted)").await;
+        *backend.fail_expunge.lock().unwrap() = true;
+        minutes(6).await;
+        *backend.fail_expunge.lock().unwrap() = false;
+        s.handle_command(r"c UID STORE 2 +FLAGS (\Deleted)").await;
+        drop(s);
+        minutes(6).await;
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1", "m2"]);
+        assert!(deleted_for_good(&backend).is_empty());
+    }
+
+    /// A delete by COPY and mark would otherwise be for good.
+    #[tokio::test]
+    async fn thunderbird_cannot_copy_to_trash() {
+        let mut s = inbox_in("Thunderbird", Arc::new(MockBackend::new())).await;
+        let r = s.handle_command("b UID COPY 1 Trash").await;
+        assert!(r[0].starts_with("b NO [CANNOT]"), "{r:?}");
+    }
+
+    #[test]
+    fn a_uid_set_covers_mails_that_left_the_view() {
+        for set in ["7", "1,7", "5:9", "9:5", "5:*", "*:5", "1:2,7:7"] {
+            assert!(in_uid_set(set, 7), "{set}");
+        }
+        for set in ["6", "1:6", "8:*", "17", ""] {
+            assert!(!in_uid_set(set, 7), "{set}");
+        }
     }
 
     #[tokio::test]
