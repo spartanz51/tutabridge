@@ -2,8 +2,10 @@ use log::{debug, info};
 use std::borrow::Cow;
 use std::sync::Arc;
 use tutasdk::entities::generated::tutanota::{Mail, MailAddress, TutanotaFile};
+use tutasdk::IdTupleGenerated;
 
 use crate::activity::{Activity, ActivityEvent, ClientGuard, ClientIdentity};
+use crate::event_handler::assign_uid_and_upsert;
 use crate::imap::search::{self, MsgView};
 use crate::mail::mail_to_rfc2822;
 use crate::mail::parser::{parse_address_headers, AddressHeaders, ParsedMessage};
@@ -12,7 +14,7 @@ use crate::mail::rfc2822::{
     format_rfc2822_date, reply_to_addresses,
 };
 use crate::store::LocalStore;
-use crate::sync::{ImapDeletions, MailStore};
+use crate::sync::{ImapDeletions, MailStore, StoredMail};
 use crate::tuta::{FolderInfo, MailBackend};
 use crate::util::lock_recover;
 use tutabridge_tuta::folder_system::MailSetKind;
@@ -327,9 +329,39 @@ impl ImapSession {
         wait: std::time::Duration,
     ) -> Result<Option<u32>, String> {
         let draft = self.backend.create_draft(msg).await?;
-        Ok(self
-            .uid_in(mailbox, &draft.element_id.to_string(), wait)
-            .await)
+        let element_id = draft.element_id.to_string();
+        let mut uid = self.uid_in(mailbox, &element_id, wait).await;
+        if uid.is_none() {
+            // Without the UID, Thunderbird 140 and 153 take another draft for
+            // this one and delete it at the next save.
+            self.list_draft(mailbox, &draft).await;
+            uid = self.uid_in(mailbox, &element_id, Default::default()).await;
+        }
+        Ok(uid.filter(|&uid| uid != 0))
+    }
+
+    /// Add a draft that was just saved to its folder, as its late event will.
+    async fn list_draft(&self, mailbox: &str, draft: &IdTupleGenerated) {
+        let (list_id, element_id) = (draft.list_id.to_string(), draft.element_id.to_string());
+        let name = super::utf7::decode(mailbox).unwrap_or_else(|| mailbox.to_string());
+        let folder = self.store.folder_by_imap_path(&name).await;
+        let (Some(local_store), Some(folder)) = (&self.local_store, folder) else {
+            return;
+        };
+        match self.backend.load_mail(&list_id, &element_id).await {
+            Ok(Some(mail)) => {
+                let mut stored = StoredMail {
+                    mail,
+                    body_loaded: false,
+                    uid: 0,
+                    attachments_pending: false,
+                };
+                assign_uid_and_upsert(&self.store, local_store, &folder, &element_id, &mut stored)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("The saved draft could not be listed: {e}"),
+        }
     }
 
     /// The UID of mail `element_id` in `mailbox`, waiting up to `wait` for it
@@ -3611,6 +3643,35 @@ pub(crate) mod tests {
         ));
     }
 
+    /// Its event can be 90 s late when the connection to Tuta has just died.
+    #[tokio::test(start_paused = true)]
+    async fn a_draft_whose_event_is_late_still_gets_its_uid() {
+        let dir = std::env::temp_dir().join(format!("tb-late-{}", rand::random::<u64>()));
+        let local = open_cache(&dir);
+        let mut mail = make_mail("late", "s", false);
+        mail.state = 0;
+        let backend = Arc::new(MockBackend::with_mails(vec![mail.clone()]));
+        let store = MailStore::new();
+        store.set_folder_list(vec![drafts_folder()]).await;
+        let s = ImapSession::new(store.clone(), backend, None, Some(local.clone()));
+        let msg = crate::mail::parser::parse_rfc2822("Subject: s\r\n\r\ntext");
+        let wait = std::time::Duration::from_secs(2);
+        let uid = s.create_draft(&msg, "Drafts", wait).await.unwrap();
+        assert_eq!(uid, Some(1));
+
+        // The event does not number it again.
+        let mut late = StoredMail {
+            mail,
+            body_loaded: false,
+            uid: 0,
+            attachments_pending: false,
+        };
+        assign_uid_and_upsert(&store, &local, &drafts_folder(), "late", &mut late).await;
+        let listed = store.get_folder("drafts").await;
+        assert_eq!(listed.iter().map(|m| m.uid).collect::<Vec<_>>(), [1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn drafts_folder() -> FolderInfo {
         FolderInfo {
             id: "drafts".into(),
@@ -3889,6 +3950,11 @@ pub(crate) mod tests {
         ) -> Result<Vec<Mail>, String> {
             Ok(self.mails.lock().unwrap().clone())
         }
+        async fn create_draft(&self, _: &ParsedMessage) -> Result<IdTupleGenerated, String> {
+            let id = self.mails.lock().unwrap()[0]._id.clone();
+            Ok(id.unwrap())
+        }
+
         async fn load_mail(
             &self,
             _list_id: &str,

@@ -958,7 +958,7 @@ async fn resolve_mail(
 /// upsert both `MailStore` and the `LocalStore` metadata row in one step.
 /// A mail the folder already holds keeps its UID: an event applied twice
 /// (replayed batch, mail already listed by a sync) must not renumber it.
-async fn assign_uid_and_upsert(
+pub(crate) async fn assign_uid_and_upsert(
     store: &MailStore,
     local_store: &LocalStore,
     target_folder: &FolderInfo,
