@@ -771,8 +771,15 @@ impl ImapSession {
             let cached = &self.mails[idx];
             let seq = idx + 1;
             let deleted = lock_recover(&self.deletions.uids).contains(&cached.uid);
-            let resp =
-                build_fetch_response(seq, cached, &items, uid_mode, body.as_deref(), deleted);
+            let resp = build_fetch_response(
+                seq,
+                cached,
+                &items,
+                uid_mode,
+                body.as_deref(),
+                deleted,
+                self.is_draft(&cached.mail),
+            );
             responses.push(resp);
         }
 
@@ -815,6 +822,7 @@ impl ImapSession {
                     cached,
                     body.as_deref(),
                     deleted.contains(&cached.uid),
+                    self.is_draft(&cached.mail),
                 );
                 search::matches(&query, &view, &ctx)
             })
@@ -842,6 +850,7 @@ impl ImapSession {
         cached: &'a CachedMail,
         body: Option<&crate::body_cache::BodyEntry>,
         deleted: bool,
+        draft: bool,
     ) -> MsgView<'a> {
         // A cold body means headers/size come from the placeholder rendering
         // (real headers from metadata, stub body), same as unloaded messages.
@@ -885,7 +894,7 @@ impl ImapSession {
             sent_ms,
             unread: cached.mail.unread,
             deleted,
-            draft: is_draft(&cached.mail),
+            draft,
             size,
         }
     }
@@ -945,7 +954,7 @@ impl ImapSession {
                 } else {
                     String::new()
                 };
-                let flags = mail_flags(&m.mail, deleted.contains(&m.uid));
+                let flags = mail_flags(&m.mail, deleted.contains(&m.uid), self.is_draft(&m.mail));
                 responses.push(format!("* {} FETCH ({uid}{flags})\r\n", i + 1));
             }
         }
@@ -997,16 +1006,26 @@ impl ImapSession {
         Ok(())
     }
 
+    fn in_bin(&self) -> bool {
+        self.selected_folder
+            .as_ref()
+            .is_some_and(|f| matches!(f.kind, MailSetKind::Trash | MailSetKind::Spam))
+    }
+
+    /// Thunderbird uses the \Draft flag to decide whether to issue UID EXPUNGE
+    /// for a superseded draft. It then expunges all the mails that it marked
+    /// together. In Trash and Spam that deletes for good, so no flag there.
+    fn is_draft(&self, mail: &Mail) -> bool {
+        // Tuta MailState.DRAFT.
+        mail.state == 0 && !self.in_bin()
+    }
+
     /// Clients hide a mail as soon as it is marked and may expunge it days
     /// later, or never, so move it to Trash now. In Trash and Spam only an
     /// expunge deletes, because it is for good.
     async fn trash_marked(&self, indices: &[usize]) -> Result<(), String> {
-        let in_bin = self
-            .selected_folder
-            .as_ref()
-            .is_some_and(|f| matches!(f.kind, MailSetKind::Trash | MailSetKind::Spam));
         let ids = self.ids_still_here(indices)?;
-        if in_bin || ids.is_empty() {
+        if self.in_bin() || ids.is_empty() {
             return Ok(());
         }
         let count = ids.len();
@@ -1482,13 +1501,7 @@ fn fetch_items_use_content(items: &str) -> bool {
     u.contains("BODY") || u.contains("RFC822") || u.contains("ENVELOPE")
 }
 
-// Tuta MailState.DRAFT. Thunderbird uses this flag to decide
-// whether to issue UID EXPUNGE for a superseded draft.
-fn is_draft(mail: &Mail) -> bool {
-    mail.state == 0
-}
-
-fn mail_flags(mail: &Mail, deleted: bool) -> String {
+fn mail_flags(mail: &Mail, deleted: bool, draft: bool) -> String {
     let mut flags = Vec::new();
     if !mail.unread {
         flags.push("\\Seen");
@@ -1496,7 +1509,7 @@ fn mail_flags(mail: &Mail, deleted: bool) -> String {
     if deleted {
         flags.push("\\Deleted");
     }
-    if is_draft(mail) {
+    if draft {
         flags.push("\\Draft");
     }
     format!("FLAGS ({})", flags.join(" "))
@@ -1513,6 +1526,7 @@ fn build_fetch_response(
     uid_mode: bool,
     body: Option<&crate::body_cache::BodyEntry>,
     deleted: bool,
+    draft: bool,
 ) -> Vec<u8> {
     let items_upper = items.to_ascii_uppercase();
     let mut parts = Vec::new();
@@ -1531,7 +1545,7 @@ fn build_fetch_response(
     }
 
     if items_upper.contains("FLAGS") {
-        parts.push(mail_flags(&cached.mail, deleted));
+        parts.push(mail_flags(&cached.mail, deleted, draft));
     }
 
     if items_upper.contains("INTERNALDATE") {
@@ -2136,7 +2150,7 @@ pub(crate) mod tests {
         body: Option<&crate::body_cache::BodyEntry>,
     ) -> String {
         String::from_utf8(super::build_fetch_response(
-            seq, cached, items, uid_mode, body, false,
+            seq, cached, items, uid_mode, body, false, false,
         ))
         .expect("text response")
     }
@@ -2862,7 +2876,7 @@ pub(crate) mod tests {
         ] {
             let request = format!("BODY.PEEK[TEXT]<{start}.{count}>");
             let response =
-                super::build_fetch_response(1, &cached, &request, false, Some(&body), false);
+                super::build_fetch_response(1, &cached, &request, false, Some(&body), false, false);
             let mut expected =
                 format!("* 1 FETCH (BODY[TEXT]<{start}> {{{}}}\r\n", bytes.len()).into_bytes();
             expected.extend_from_slice(bytes);
@@ -5690,6 +5704,26 @@ pub(crate) mod tests {
         s.handle_command("d UID EXPUNGE 3").await;
         assert_eq!(ids(&backend.trashed.lock().unwrap()), ["d"]);
         assert!(backend.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_draft_in_trash_has_no_draft_flag() {
+        let mut s = three_in_trash(Arc::new(MockBackend::new())).await;
+        let mut mails = s.store.get_folder("trash").await;
+        mails[0].mail.state = 0;
+        s.store.set_folder("trash", mails).await;
+        s.handle_command("a SELECT Trash").await;
+        for command in ["UID FETCH 1 FLAGS", r"UID STORE 1 +FLAGS (\Deleted)"] {
+            let r = s.handle_command(&format!("b {command}")).await;
+            assert!(
+                r[0].contains("FLAGS (") && !r[0].contains(r"\Draft"),
+                "{r:?}"
+            );
+        }
+        assert_eq!(
+            s.handle_command("c UID SEARCH DRAFT").await[0].trim(),
+            "* SEARCH"
+        );
     }
 
     #[tokio::test]
