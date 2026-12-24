@@ -647,9 +647,11 @@ impl ImapSession {
             // FETCH. The mailbox lists every message, but only the newest
             // `sync_limit` bodies are pre-warmed — older ones are fetched
             // here, on demand, the first time a client opens them.
-            if needs_body(&items) && !self.mails[idx].body_loaded {
+            if needs_body(&items) {
                 // The syncer (or another connection) may have fetched it
-                // since our snapshot; the disk cache also counts.
+                // since our snapshot; the disk cache also counts. A saved
+                // body can also be lost, on a full disk or in a power cut:
+                // download it again rather than serve a mail without text.
                 let available = match &elem_id {
                     Some(eid) => self.store.get_body(eid).await.is_some(),
                     None => false,
@@ -2944,6 +2946,39 @@ pub(crate) mod tests {
             writer,
             b"* 1 FETCH (UID 1 BODY[TEXT]<2> {1}\r\n\xa9)\r\ne OK UID FETCH completed\r\n"
         );
+    }
+
+    /// A power cut can leave an empty file for a mail that counts as loaded.
+    #[tokio::test]
+    async fn a_lost_body_is_downloaded_again_or_refused() {
+        let dir = std::env::temp_dir().join(format!("tb-lost-{}", rand::random::<u64>()));
+        let local = open_cache(&dir);
+        let mail = make_mail("lost", "s", false);
+        local
+            .upsert_mail_metadata(&crate::sync::mail_to_metadata(&mail, "inbox", 1))
+            .unwrap();
+        std::fs::write(dir.join("mails/lost.eml.enc"), b"").unwrap();
+        let backend = Arc::new(MockBackend::new());
+        backend.add_details("lost", make_details("<p>The text</p>"));
+        let text = base64::engine::general_purpose::STANDARD.encode("<p>The text</p>");
+        for offline in [true, false] {
+            let store = MailStore::new();
+            store.bodies().set_local_store(local.clone());
+            store.set_folder_list(vec![inbox_folder()]).await;
+            crate::sync::load_cached_folder(&store, &local, &inbox_folder())
+                .await
+                .unwrap();
+            assert!(store.get_folder("inbox").await[0].body_loaded);
+            let mut s = ImapSession::new(store, backend.clone(), None, Some(local.clone()));
+            s.handle_command("a LOGIN u p").await;
+            s.handle_command("b SELECT INBOX").await;
+            backend.set_fail_details(offline);
+            let r = s.handle_command("c UID FETCH 1 (BODY.PEEK[])").await;
+            assert_eq!(r[0].starts_with("c NO [UNAVAILABLE]"), offline, "{r:?}");
+            assert_eq!(r[0].contains(&text), !offline, "{r:?}");
+        }
+        assert!(local.read_eml("lost").unwrap().unwrap().contains(&text));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Geary and Convey build each list preview from the first 256 octets of
