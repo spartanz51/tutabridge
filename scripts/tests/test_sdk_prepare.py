@@ -117,6 +117,23 @@ class Preparation(unittest.TestCase):
         shutil.copy2(self.root/'sdk/patches/01.patch',self.root/'sdk/patches/02.patch')
         with self.assertRaisesRegex(ValueError,'already included'):prep.prepare(self.root,update_expected=True)
 
+    def test_verify_each_only_refuses_formatting_errors_of_our_patches(self):
+        real=subprocess.run
+        def cargo(listed):
+            answers=iter(listed)
+            def run(args,**kwargs):
+                if args[:2]==['cargo','test']:return subprocess.CompletedProcess(args,0)
+                if args[:2]!=['cargo','fmt']:return real(args,**kwargs)
+                files=next(answers)
+                return subprocess.CompletedProcess(args,1 if files is None or files else 0,'\n'.join(files or []))
+            return patch.object(prep.subprocess,'run',side_effect=run)
+        for listed in (([],[]),(['tuta.rs'],['tuta.rs'])):
+            with cargo(listed):prep.generate(self.root,verify_each=True)
+        with cargo((['tuta.rs'],['tuta.rs','ours.rs'])),self.assertRaisesRegex(ValueError,'01.patch is not formatted: ours.rs'):
+            prep.generate(self.root,verify_each=True)
+        with cargo((None,)),self.assertRaisesRegex(ValueError,'cargo fmt failed'):
+            prep.generate(self.root,verify_each=True)
+
     def test_tree_mismatch_and_dirty_official_checkout_refused(self):
         good=(self.root/'sdk/EXPECTED').read_text()
         (self.root/'sdk/EXPECTED').write_text(good.replace(self.expected['tree'],'0'*40))

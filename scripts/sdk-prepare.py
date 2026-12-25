@@ -146,6 +146,14 @@ def extract(source, tree, output, paths=EXPORT):
                 target.chmod(0o755 if item.mode & 0o111 else 0o644)
 
 
+def unformatted(work):
+    result=subprocess.run(['cargo','fmt','--check','-p','tuta-sdk','--','-l'],cwd=work,stdout=subprocess.PIPE,text=True)
+    files=set(result.stdout.splitlines())
+    if result.returncode and not files:
+        raise ValueError('cargo fmt failed')
+    return files
+
+
 def generate(root, verify_each=False):
     base, patches = inputs(root)
     verify_source(root,base)
@@ -158,6 +166,8 @@ def generate(root, verify_each=False):
             work=scratch/'test'
             git(source,'worktree','add','--quiet','--detach',str(work),base)
             cleanup.callback(lambda: git(source,'worktree','remove','--force',str(work)))
+            # Tuta can format with another Rust version than ours: only our patches count.
+            upstream=unformatted(work)
         for name,_ in patches:
             p=root/'sdk/patches'/name
             try:
@@ -172,7 +182,9 @@ def generate(root, verify_each=False):
                 tree=git(source,'write-tree',env=env)
                 # Full upstream workspace/fixtures are needed by SDK tests only.
                 git(work,'read-tree','--reset','-u',tree)
-                subprocess.run(['cargo','fmt','--check','-p','tuta-sdk'],cwd=work,check=True)
+                files=unformatted(work)-upstream
+                if files:
+                    raise ValueError(f'{name} is not formatted: '+', '.join(sorted(files)))
                 target=os.environ.get('CARGO_TARGET_DIR',str(root/'target/sdk-verify'))
                 subprocess.run(['cargo','test','--quiet','-p','tuta-sdk'],cwd=work,
                     env=dict(os.environ,CARGO_TARGET_DIR=target),check=True)
