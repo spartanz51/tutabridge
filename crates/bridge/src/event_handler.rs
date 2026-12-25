@@ -57,7 +57,9 @@ const BACKGROUND_RETRY: Duration = Duration::from_secs(30 * 60);
 #[derive(Default)]
 struct Repairs {
     refresh_list: bool,
-    folders: HashSet<String>,
+    /// Folders to list again. When unreadable mails are all that is missing
+    /// from one, they are named: it is worth a listing once one can be read.
+    folders: HashMap<String, HashSet<(String, String)>>,
     mails: HashSet<(String, String)>,
 }
 
@@ -91,7 +93,10 @@ struct Recovery {
 impl Recovery {
     fn defer(&mut self, repairs: Repairs) {
         self.background.refresh_list |= repairs.refresh_list;
-        self.background.folders.extend(repairs.folders);
+        for (entries, unreadable) in repairs.folders {
+            let known = self.background.folders.entry(entries);
+            known.and_modify(HashSet::clear).or_insert(unreadable);
+        }
         self.background.mails.extend(repairs.mails);
         self.background_at
             .get_or_insert_with(|| Instant::now() + BACKGROUND_RETRY);
@@ -463,7 +468,10 @@ async fn apply_batch(
     // batch); a lone DELETE means a trash / hard-delete.
     for ev in &mail_set_entry_deletes {
         if listing.refresh_list && !folder_by_entries.contains_key(ev.instance_list_id.as_str()) {
-            listing.folders.insert(ev.instance_list_id.clone());
+            listing
+                .folders
+                .entry(ev.instance_list_id.clone())
+                .or_default();
         }
         apply_mail_set_entry_delete(store, local_store, &folder_by_entries, ev).await;
     }
@@ -491,9 +499,9 @@ async fn apply_batch(
     for entries_list_id in fallback_folders {
         let Some(folder) = folder_by_entries.get(entries_list_id.as_str()).copied() else {
             if repairs.refresh_list {
-                repairs.folders.insert(entries_list_id);
+                repairs.folders.entry(entries_list_id).or_default();
             } else if background.refresh_list {
-                background.folders.insert(entries_list_id);
+                background.folders.entry(entries_list_id).or_default();
             }
             continue;
         };
@@ -501,31 +509,48 @@ async fn apply_batch(
             "Event bus: fallback full sync for {} (batch {})",
             folder.imap_path, batch.batch_id
         );
-        if !repairs.folders.contains(&entries_list_id)
-            && !background.folders.contains(&entries_list_id)
-            && !refresh_folder(store, local_store, backend, folder).await
-        {
-            repairs.folders.insert(entries_list_id);
+        let known = match repairs.folders.get_mut(&entries_list_id) {
+            Some(unreadable) => Some(unreadable),
+            None => background.folders.get_mut(&entries_list_id),
+        };
+        if let Some(unreadable) = known {
+            // Another mail is missing now, only a listing can bring it.
+            unreadable.clear();
+        } else if let Some(missing) = refresh_folder(store, local_store, backend, folder).await {
+            repairs.folders.insert(entries_list_id, missing);
         }
     }
     new_mail
 }
 
+/// `None` once the folder is complete, else its unreadable mails if they are
+/// all that is missing.
 async fn refresh_folder(
     store: &MailStore,
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     folder: &FolderInfo,
-) -> bool {
-    sync_folder(store, local_store, backend, folder)
-        .await
-        .unwrap_or_else(|e| {
+) -> Option<HashSet<(String, String)>> {
+    match sync_folder(store, local_store, backend, folder).await {
+        Ok(listing) => (!listing.complete).then_some(listing.unreadable),
+        Err(e) => {
             warn!(
                 "Event bus fallback sync failed for {}: {e}",
                 folder.imap_path
             );
-            false
-        })
+            Some(HashSet::new())
+        }
+    }
+}
+
+/// Whether one of these mails can be read now, or is gone.
+async fn any_settled(backend: &dyn MailBackend, mails: &HashSet<(String, String)>) -> bool {
+    for (list, id) in mails {
+        if backend.load_mail(list, id).await.is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 impl Repairs {
@@ -544,14 +569,19 @@ impl Repairs {
         }
         if !self.folders.is_empty() {
             let folders = store.list_folders().await;
-            for entries in std::mem::take(&mut self.folders) {
-                let retry = match folders.iter().find(|f| f.entries_list_id == entries) {
-                    Some(folder) => !refresh_folder(store, local_store, backend, folder).await,
+            for (entries, unreadable) in std::mem::take(&mut self.folders) {
+                let missing = match folders.iter().find(|f| f.entries_list_id == entries) {
+                    Some(_)
+                        if !unreadable.is_empty() && !any_settled(backend, &unreadable).await =>
+                    {
+                        Some(unreadable)
+                    }
+                    Some(folder) => refresh_folder(store, local_store, backend, folder).await,
                     // A complete listing confirms a removed or unsupported folder.
-                    None => self.refresh_list,
+                    None => self.refresh_list.then(HashSet::new),
                 };
-                if retry {
-                    self.folders.insert(entries);
+                if let Some(missing) = missing {
+                    self.folders.insert(entries, missing);
                 }
             }
         }
@@ -1188,10 +1218,11 @@ mod tests {
 /// The syncer and the event handler running together at startup, as the bridge
 /// runs them: the catch-up events must survive the cache load.
 #[cfg(test)]
-mod startup_tests {
+pub(crate) mod startup_tests {
     use super::*;
     use crate::mail::parser::ParsedMessage;
     use crate::sync::{mail_to_metadata, run_syncer};
+    use crate::tuta::Listing;
     use crypto_primitives::aes::Aes256Key;
     use crypto_primitives::key::GenericAesKey;
     use crypto_primitives::randomizer_facade::RandomizerFacade;
@@ -1216,7 +1247,7 @@ mod startup_tests {
         GeneratedId(s.to_string())
     }
 
-    fn mail(element: &str, received_ms: u64) -> Mail {
+    pub(crate) fn mail(element: &str, received_ms: u64) -> Mail {
         Mail {
             _id: Some(IdTupleGenerated::new(id("list1"), id(element))),
             _permissions: id("perm"),
@@ -1286,11 +1317,25 @@ mod startup_tests {
         mail_not_found: bool,
         partial_reads: usize,
         inbox_reads: Arc<std::sync::atomic::AtomicUsize>,
+        /// While true, the last mail of `listed` cannot be decrypted.
+        locked: Arc<std::sync::atomic::AtomicBool>,
+        mail_reads: Arc<std::sync::atomic::AtomicUsize>,
         /// How many times a body was asked for.
         details_asked: std::sync::atomic::AtomicUsize,
     }
     #[async_trait::async_trait]
     impl MailBackend for OfflineBackend {
+        async fn mails_for_sync(&self, f: &FolderInfo) -> Result<Listing<Mail>, String> {
+            let mails = self.load_mail_ids_for_folder(f, 0).await?;
+            let mut listing = Listing::mails(mails);
+            if self.locked.load(Ordering::Relaxed) {
+                let id = listing.items.pop().unwrap()._id.unwrap();
+                listing.complete = false;
+                listing.unreadable =
+                    HashSet::from([(id.list_id.to_string(), id.element_id.to_string())]);
+            }
+            Ok(listing)
+        }
         async fn load_mail_ids_for_folder(
             &self,
             f: &FolderInfo,
@@ -1310,6 +1355,7 @@ mod startup_tests {
             self.listed.clone().ok_or_else(|| "offline".into())
         }
         async fn load_mail(&self, _l: &str, _e: &str) -> Result<Option<Mail>, String> {
+            self.mail_reads.fetch_add(1, Ordering::Relaxed);
             if self.mail_not_found {
                 Ok(None)
             } else {
@@ -1596,6 +1642,57 @@ mod startup_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_folder_is_not_listed_again_and_again_for_an_unreadable_mail() {
+        let (dir, ls) = retry_store();
+        let store = MailStore::new();
+        store.set_folder_list(vec![folder()]).await;
+        ls.set_event_bus_batch_id("group", "b0").unwrap();
+        let ids = Mutex::new(ls.load_event_bus_state().unwrap());
+        let mut backend = OfflineBackend {
+            listed: Some(vec![mail("good", 2), mail("locked", 1)]),
+            ..Default::default()
+        };
+        backend.locked.store(true, Ordering::Relaxed);
+        let reads = |b: &OfflineBackend| {
+            (
+                b.inbox_reads.load(Ordering::Relaxed),
+                b.mail_reads.load(Ordering::Relaxed),
+            )
+        };
+        let mut recovery = Recovery::default();
+        process(&store, &ls, &backend, &ids, &mut recovery, arrival()).await;
+        for _ in 0..MAX_RETRIES {
+            retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
+        }
+        assert!(in_memory(&store, "good").await);
+        assert_eq!(reads(&backend), (1, MAX_RETRIES));
+        assert_eq!(ids.lock().unwrap()["group"], "b1");
+        recovery.background.retry(&store, &ls, &backend).await;
+        assert_eq!(reads(&backend), (1, MAX_RETRIES + 1));
+
+        // Another mail of this folder could not be loaded: list it again.
+        let EventBusMessage::EntityUpdate(mut next) = arrival() else {
+            unreachable!()
+        };
+        next.batch_id = "b2".into();
+        let next = EventBusMessage::EntityUpdate(next);
+        process(&store, &ls, &backend, &ids, &mut recovery, next).await;
+        recovery.background.retry(&store, &ls, &backend).await;
+        assert_eq!(reads(&backend), (2, MAX_RETRIES + 1));
+        assert!(!recovery.background.is_empty());
+
+        // An official client has shared its key, or the mail is gone.
+        backend.locked.store(false, Ordering::Relaxed);
+        backend.mail_not_found = true;
+        recovery.background.retry(&store, &ls, &backend).await;
+        assert!(in_memory(&store, "locked").await);
+        assert!(recovery.background.is_empty());
+        assert_eq!(reads(&backend), (3, MAX_RETRIES + 2));
+        drop(ls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn deferred_reads_do_not_hold_the_cursor_or_delay_a_new_failure() {
         let (dir, ls) = retry_store();
         let store = MailStore::new();
@@ -1605,7 +1702,7 @@ mod startup_tests {
         let mut backend = OfflineBackend::default();
         let mut recovery = Recovery::default();
         recovery.defer(Repairs {
-            folders: HashSet::from(["entries".into()]),
+            folders: HashMap::from([("entries".into(), HashSet::new())]),
             ..Default::default()
         });
         let due = recovery.background_at;
@@ -1639,7 +1736,7 @@ mod startup_tests {
         let deleted = update("b4", "old", Operation::Delete);
         process(&store, &ls, &backend, &ids, &mut recovery, deleted).await;
         assert!(recovery.background.mails.is_empty());
-        assert!(recovery.background.folders.contains("entries"));
+        assert!(recovery.background.folders.contains_key("entries"));
         assert_eq!(ids.lock().unwrap()["group"], "b4");
         drop(ls);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1719,7 +1816,7 @@ mod startup_tests {
         db.execute_batch("DROP TRIGGER reject_sync").unwrap();
         retry_group(&store, &ls, &backend, &ids, &mut recovery, "group").await;
         assert!(ls.get_meta(crate::store::FULL_METADATA_MARKER).is_none());
-        assert!(recovery.background.folders.contains("entries"));
+        assert!(recovery.background.folders.contains_key("entries"));
         let due = recovery.background_at.unwrap();
         assert_eq!(ls.load_event_bus_state().unwrap()["group"], "b0");
         assert_eq!(ids.lock().unwrap()["group"], "b0");
@@ -1730,7 +1827,7 @@ mod startup_tests {
         assert_eq!(ids.lock().unwrap()["group"], "b1");
         assert_eq!(backend.inbox_reads.load(Ordering::Relaxed), 1 + MAX_RETRIES);
         assert_eq!(recovery.background_at, Some(due));
-        assert!(recovery.background.folders.contains("entries"));
+        assert!(recovery.background.folders.contains_key("entries"));
         drop((ls, db));
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -26,7 +26,7 @@ use tutasdk::entities::generated::tutanota::{
 };
 use tutasdk::entities::Entity;
 use tutasdk::login::{CredentialType, Credentials};
-use tutasdk::{CustomId, GeneratedId, IdTupleGenerated, LoggedInSdk, Sdk};
+use tutasdk::{ApiCallError, CustomId, GeneratedId, IdTupleGenerated, LoggedInSdk, Sdk};
 
 const FIXTURES: &str = "http://localhost:9000";
 const DRAFT_URL: &str = "http://localhost:9000/rest/tutanota/MailDetailsDraft/draft-list/draft-id";
@@ -1672,5 +1672,58 @@ async fn empty_delete_sends_no_request_and_failed_batches_stop_later_ones() {
             session.server.deletes.lock().unwrap().len(),
             successful_batches + 1
         );
+    }
+}
+
+/// The answer of an external contact to a password-protected mail has its key
+/// in `groupEncBucketKey`. The bridge splits a page on this error: another type
+/// would hide the other mails of the page again.
+#[tokio::test]
+async fn the_answer_of_an_external_contact_fails_its_whole_page_with_an_sdk_error() {
+    let session = session().await;
+    let mail = fixture_mail(&session).await;
+    let group = mail_group_key(&session, &mail).await;
+    let list = mail._id.as_ref().unwrap().list_id.clone();
+    let key = test_session_key();
+    let raw = |mail: &Mail| -> serde_json::Value {
+        let json = session
+            .sdk
+            .serialize_instance_to_json(mail.clone(), key.clone());
+        serde_json::from_str(&json.unwrap()).unwrap()
+    };
+    let mut good = mail.clone();
+    good._id.as_mut().unwrap().element_id = GeneratedId("good".into());
+    good._ownerEncSessionKey = Some(wrap(&group, &key));
+    let mut bad = good.clone();
+    bad._id.as_mut().unwrap().element_id = GeneratedId("bad".into());
+    bad._ownerEncSessionKey = None;
+    bad._ownerKeyVersion = None;
+    bad.bucketKey = Some(BucketKey {
+        pubEncBucketKey: None,
+        groupEncBucketKey: Some(vec![1; 65]),
+        ..placeholder_bucket(&mail)
+    });
+    let (good, bad) = (raw(&good), raw(&bad));
+    let url = format!("{FIXTURES}/rest/tutanota/Mail/{list}?ids=");
+    let respond = |ids: &str, body| session.server.respond(&format!("{url}{ids}"), &body);
+    respond("good", serde_json::json!([good]));
+    respond("good%2Cbad", serde_json::json!([good, bad]));
+    let alone = format!("{FIXTURES}/rest/tutanota/Mail/{list}/bad");
+    session.server.respond(&alone, &bad);
+
+    let client = session.sdk.mail_facade().get_crypto_entity_client();
+    let page = ["good", "bad"].map(|id| GeneratedId(id.into()));
+    let read = client.load_multiple::<Mail>(&list, &page[..1]).await;
+    assert_eq!(read.unwrap().len(), 1);
+    let id = IdTupleGenerated::new(list.clone(), page[1].clone());
+    for error in [
+        client
+            .load_multiple::<Mail>(&list, &page)
+            .await
+            .unwrap_err(),
+        client.load::<Mail, _>(&id).await.unwrap_err(),
+    ] {
+        assert!(matches!(error, ApiCallError::InternalSdkError { .. }));
+        assert!(error.to_string().contains("groupEncBucketKey"), "{error}");
     }
 }
