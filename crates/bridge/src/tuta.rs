@@ -3,7 +3,8 @@ use crypto_primitives::aes::{Aes256Key, InitializationVector, AES_256_KEY_SIZE};
 use crypto_primitives::blake3::blake3_kdf;
 use crypto_primitives::key::GenericAesKey;
 use crypto_primitives::randomizer_facade::RandomizerFacade;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use tutabridge_tuta::folder_system::{FolderSystem, MailSetExt, MailSetKind};
 use tutabridge_tuta::mail::MailExtensions;
@@ -51,6 +52,10 @@ pub const IMAP_DELIMITER: char = '/';
 pub struct Listing<T> {
     pub items: Vec<T>,
     pub complete: bool,
+    /// The (list, element) ids of the mails the SDK cannot decrypt, when
+    /// nothing else keeps the listing from being complete. Only the first ones
+    /// if there are many.
+    pub unreadable: HashSet<(String, String)>,
 }
 
 impl<T> Listing<T> {
@@ -68,6 +73,7 @@ impl<T> Listing<T> {
         Self {
             complete: items.len() == count,
             items,
+            unreadable: HashSet::new(),
         }
     }
 }
@@ -81,7 +87,7 @@ impl Listing<FolderInfo> {
 }
 
 impl Listing<Mail> {
-    fn mails(items: Vec<Mail>) -> Self {
+    pub(crate) fn mails(items: Vec<Mail>) -> Self {
         Self::filtered(items, |m| {
             m._id
                 .as_ref()
@@ -477,34 +483,21 @@ impl TutaSession {
                 .push(entry.mail.element_id.clone());
         }
 
-        let mut mails = Vec::new();
-        let mut complete = true;
-        for (list_id_str, element_ids) in &by_list {
-            let list_id = tutasdk::GeneratedId(list_id_str.clone());
-            // Match the SDK's request size. A failed page must not discard
-            // the other pages of a large folder.
-            const BATCH_SIZE: usize = 100;
-            for ids in element_ids.chunks(BATCH_SIZE) {
-                match self
-                    .crypto_client()
-                    .load_multiple::<Mail>(&list_id, ids)
-                    .await
-                {
-                    Ok(batch) => {
-                        complete &= mail_batch_complete(ids, &batch);
-                        mails.extend(batch);
-                    }
-                    Err(_) => {
-                        log::warn!("Mail batch failed, keeping cached entries");
-                        complete = false;
-                    }
-                }
-            }
-        }
-
-        let mut listing = Listing::mails(mails);
-        listing.complete &= complete;
-        Ok(listing)
+        // Match the SDK's request size.
+        const BATCH_SIZE: usize = 100;
+        let pages = by_list
+            .iter()
+            .flat_map(|(list, ids)| {
+                ids.chunks(BATCH_SIZE)
+                    .map(move |page| (list.as_str(), page))
+            })
+            .collect();
+        let client = &self.crypto_client();
+        Ok(load_pages(pages, |list, ids| async move {
+            let list = tutasdk::GeneratedId(list);
+            client.load_multiple::<Mail>(&list, &ids).await
+        })
+        .await)
     }
 
     async fn load_mail_details_impl(
@@ -1153,6 +1146,57 @@ fn self_send_cache_key(subject: &str, sender: &str, recipient: &str) -> String {
     )
 }
 
+/// Load the mails of a folder page by page. A failed page must not discard the
+/// others, and one mail the SDK cannot decrypt fails its whole page: split that
+/// page until the mail is alone.
+async fn load_pages<F>(
+    mut pages: Vec<(&str, &[tutasdk::GeneratedId])>,
+    load: impl Fn(String, Vec<tutasdk::GeneratedId>) -> F,
+) -> Listing<Mail>
+where
+    F: Future<Output = Result<Vec<Mail>, ApiCallError>>,
+{
+    // Finding one costs about 14 requests. If all of them fail, stop there.
+    const MAX_UNREADABLE: usize = 20;
+    let mut mails = Vec::new();
+    let mut unreadable = HashSet::new();
+    let mut complete = true;
+    // Newest first, `pop` takes the last one.
+    pages.reverse();
+    while let Some((list, ids)) = pages.pop() {
+        match load(list.to_owned(), ids.to_vec()).await {
+            Ok(batch) => {
+                complete &= mail_batch_complete(ids, &batch);
+                mails.extend(batch);
+            }
+            Err(ApiCallError::InternalSdkError { .. }) => match ids {
+                _ if unreadable.len() == MAX_UNREADABLE => {}
+                [id] => {
+                    unreadable.insert((list.to_owned(), id.to_string()));
+                }
+                _ => {
+                    let (newer, older) = ids.split_at(ids.len() / 2);
+                    pages.extend([(list, older), (list, newer)]);
+                }
+            },
+            Err(_) => {
+                log::warn!("Mail batch failed, keeping cached entries");
+                complete = false;
+            }
+        }
+    }
+    let mut listing = Listing::mails(mails);
+    listing.complete &= complete;
+    if !unreadable.is_empty() {
+        log::warn!("Could not decrypt {} mails or more", unreadable.len());
+        if listing.complete {
+            listing.unreadable = unreadable;
+        }
+        listing.complete = false;
+    }
+    listing
+}
+
 // The SDK may silently omit IDs even on a successful request.
 fn mail_batch_complete(ids: &[tutasdk::GeneratedId], mails: &[Mail]) -> bool {
     let returned: std::collections::HashSet<_> = mails
@@ -1160,6 +1204,70 @@ fn mail_batch_complete(ids: &[tutasdk::GeneratedId], mails: &[Mail]) -> bool {
         .filter_map(|m| m._id.as_ref().map(|id| id.element_id.as_str()))
         .collect();
     ids.iter().all(|id| returned.contains(id.as_str()))
+}
+
+#[cfg(test)]
+mod load_pages_tests {
+    use super::*;
+    use crate::event_handler::startup_tests::mail;
+    use std::cell::Cell;
+    use tutasdk::bindings::rest_client::RestClientError;
+    use tutasdk::GeneratedId;
+
+    /// Lists 250 mails in pages of 100. A page with an id in `locked` cannot be
+    /// decrypted, one with `offline` cannot be fetched. Also counts requests.
+    async fn list(locked: &[usize], offline: Option<usize>) -> (Listing<Mail>, usize) {
+        let ids: Vec<_> = (0..250).map(|i| GeneratedId(format!("{i}"))).collect();
+        let requests = Cell::new(0);
+        let has = |page: &[GeneratedId], i: usize| page.contains(&GeneratedId(format!("{i}")));
+        let pages = ids.chunks(100).map(|page| ("list1", page)).collect();
+        let listing = load_pages(pages, |_, page| {
+            requests.set(requests.get() + 1);
+            let result = if offline.is_some_and(|i| has(&page, i)) {
+                Err(RestClientError::NetworkError.into())
+            } else if locked.iter().any(|&i| has(&page, i)) {
+                Err(ApiCallError::internal("no session key".into()))
+            } else {
+                Ok(page.iter().map(|id| mail(id.as_str(), 1)).collect())
+            };
+            std::future::ready(result)
+        })
+        .await;
+        (listing, requests.get())
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_mail_does_not_hide_the_others_of_its_page() {
+        let (listing, requests) = list(&[142], None).await;
+        assert_eq!(
+            listing.unreadable,
+            HashSet::from([("list1".into(), "142".into())])
+        );
+        assert!(!listing.complete, "it must not be removed from the cache");
+        let listed = listing.items.iter().map(|m| {
+            let id = m._id.as_ref().unwrap();
+            id.element_id.as_str().parse::<usize>().unwrap()
+        });
+        assert!(listed.eq((0..250).filter(|&i| i != 142)), "same order");
+        assert!(requests < 20, "{requests} requests");
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_is_not_split_and_its_folder_is_listed_again() {
+        let (listing, requests) = list(&[], Some(142)).await;
+        assert_eq!((listing.items.len(), requests), (150, 3));
+        let (listing, _) = list(&[7], Some(142)).await;
+        assert_eq!(listing.items.len(), 149);
+        assert!(!listing.complete && listing.unreadable.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_search_stops_when_no_mail_can_be_read() {
+        let (listing, requests) = list(&(0..250).collect::<Vec<_>>(), None).await;
+        assert!(listing.items.is_empty() && !listing.complete);
+        assert_eq!(listing.unreadable.len(), 20);
+        assert!(requests < 60, "{requests} requests");
+    }
 }
 
 #[test]
@@ -1171,7 +1279,8 @@ fn incomplete_mail_batch_cannot_authorize_cache_cleanup() {
     assert!(mail_batch_complete(&[], &[]));
     assert!(Listing::<Mail> {
         items: vec![],
-        complete: false
+        complete: false,
+        unreadable: HashSet::new(),
     }
     .require_complete()
     .is_err());
