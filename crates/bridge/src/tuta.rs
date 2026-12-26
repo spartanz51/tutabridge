@@ -53,8 +53,7 @@ pub struct Listing<T> {
     pub items: Vec<T>,
     pub complete: bool,
     /// The (list, element) ids of the mails the SDK cannot decrypt, when
-    /// nothing else keeps the listing from being complete. Only the first ones
-    /// if there are many.
+    /// nothing else keeps the listing from being complete.
     pub unreadable: HashSet<(String, String)>,
 }
 
@@ -1170,7 +1169,7 @@ where
                 mails.extend(batch);
             }
             Err(ApiCallError::InternalSdkError { .. }) => match ids {
-                _ if unreadable.len() == MAX_UNREADABLE => {}
+                _ if unreadable.len() == MAX_UNREADABLE => complete = false,
                 [id] => {
                     unreadable.insert((list.to_owned(), id.to_string()));
                 }
@@ -1265,8 +1264,17 @@ mod load_pages_tests {
     async fn the_search_stops_when_no_mail_can_be_read() {
         let (listing, requests) = list(&(0..250).collect::<Vec<_>>(), None).await;
         assert!(listing.items.is_empty() && !listing.complete);
-        assert_eq!(listing.unreadable.len(), 20);
         assert!(requests < 60, "{requests} requests");
+    }
+
+    #[tokio::test]
+    async fn a_folder_with_mails_left_out_is_listed_again() {
+        let (listing, _) = list(&(0..20).collect::<Vec<_>>(), None).await;
+        assert_eq!((listing.items.len(), listing.unreadable.len()), (230, 20));
+        // One more in the last page, which is left out with 49 readable mails.
+        let (listing, _) = list(&(0..20).chain([249]).collect::<Vec<_>>(), None).await;
+        assert_eq!(listing.items.len(), 180);
+        assert!(!listing.complete && listing.unreadable.is_empty());
     }
 }
 
