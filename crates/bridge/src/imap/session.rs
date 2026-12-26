@@ -1214,13 +1214,16 @@ impl ImapSession {
     ) -> Result<Vec<String>, String> {
         let _writer = self.deletions.writer.lock().await;
         // Check the shared marks at purge time. Another session might have
-        // cancelled a deletion, or the mail might already have moved.
+        // cancelled a deletion, or the mail might already have moved. The ones
+        // that we moved to Trash still need their answer.
         if lock_recover(&self.deletions.uids).is_empty() {
             return Ok(Vec::new());
         }
         if let (Some(db), Some(folder)) = (&self.local_store, &self.selected_folder) {
             let current = db.deleted_uids(&folder.id).map_err(|e| e.to_string())?;
-            lock_recover(&self.deletions.uids).retain(|uid| current.contains(uid));
+            let trashed = lock_recover(&self.deletions.trashed);
+            lock_recover(&self.deletions.uids)
+                .retain(|uid| current.contains(uid) || trashed.contains(uid));
         }
         let indices: Vec<_> = {
             let marks = lock_recover(&self.deletions.uids);
@@ -5580,6 +5583,38 @@ pub(crate) mod tests {
         assert!(backend.trashed.lock().unwrap().is_empty());
         s.handle_command(r"e UID STORE 1 +FLAGS (\Deleted)").await;
         assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1"]);
+    }
+
+    /// Tuta's event can come before the client expunges the mail it marked.
+    #[tokio::test]
+    async fn an_expunge_after_the_event_still_answers_for_the_mail() {
+        let dir = std::env::temp_dir().join(format!("tb_expunge_{}", rand::random::<u64>()));
+        let inbox = inbox_folder();
+        let backend = Arc::new(MockBackend::with_mails(vec![
+            make_mail("m2", "two", false),
+            make_mail("m1", "one", false),
+        ]));
+        let local = open_cache(&dir);
+        let mut s = inbox_and_trash(backend.clone()).await;
+        s.local_store = Some(local.clone());
+        crate::sync::sync_folder(&s.store, &local, &*backend, &inbox)
+            .await
+            .unwrap();
+        s.handle_command("a SELECT INBOX").await;
+        s.handle_command(r"b UID STORE 1 +FLAGS (\Deleted)").await;
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1"]);
+        *backend.mails.lock().unwrap() = vec![make_mail("m2", "two", false)];
+        crate::sync::sync_folder(&s.store, &local, &*backend, &inbox)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.handle_command("c EXPUNGE").await,
+            ["* 1 EXPUNGE\r\n", "c OK EXPUNGE completed\r\n"]
+        );
+        assert_eq!(ids(&backend.trashed.lock().unwrap()), ["m1"]);
+        assert_eq!(s.handle_command("d EXPUNGE").await.len(), 1);
+        drop((s, local));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A mark read back from disk does not say whether Tuta moved the mail.
