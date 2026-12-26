@@ -1641,6 +1641,21 @@ pub(crate) mod startup_tests {
         check_folder_retries(delays.len() + 2, &delays).await;
     }
 
+    #[tokio::test]
+    async fn a_folder_that_two_groups_wait_for_is_listed_again() {
+        let mail = HashSet::from([("list1".to_string(), "locked".to_string())]);
+        for both in [[mail.clone(), HashSet::new()], [HashSet::new(), mail]] {
+            let mut recovery = Recovery::default();
+            for unreadable in both {
+                recovery.defer(Repairs {
+                    folders: HashMap::from([("entries".into(), unreadable)]),
+                    ..Default::default()
+                });
+            }
+            assert!(recovery.background.folders["entries"].is_empty());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_folder_is_not_listed_again_and_again_for_an_unreadable_mail() {
         let (dir, ls) = retry_store();
