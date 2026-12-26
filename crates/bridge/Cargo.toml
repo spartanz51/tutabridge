@@ -2,7 +2,7 @@
 name = "tutabridge-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.84.0"
+rust-version = "1.89.0"
 license = "GPL-3.0-or-later"
 
 [dependencies]
@@ -42,7 +42,7 @@ rand_core = "0.6"
 # Vendor OpenSSL for SQLCipher so the build needs no system OpenSSL — works
 # identically on macOS / Linux / Windows (Windows has none) and keeps the AUR
 # package self-contained.
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl"] }
 hex = "0.4"
 # WHATWG HTML tokenizer for the text/plain body: no unsafe code, and no
 # dependencies without its default `jetscii` feature (SIMD, unsafe).
@@ -68,6 +68,7 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 libc = "0.2"
 
 [dev-dependencies]
+tokio = { version = "1.43", features = ["test-util"] }
 tutabridge-tuta = { path = "../tuta", features = ["testing"] }
 tuta-sdk = { path = "../../sdk/generated/tuta-sdk/rust/sdk", features = ["net", "logging", "testing"] }
 rpassword = "7"

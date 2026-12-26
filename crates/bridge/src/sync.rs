@@ -45,8 +45,21 @@ pub struct StoredMail {
 #[derive(Default)]
 struct FolderState {
     mails: Vec<StoredMail>,
+    /// Loaded on first SELECT. Connections selecting this folder share marks.
+    deletions: Option<Arc<ImapDeletions>>,
     /// Never lowered: deleting the highest-UID mail leaves it where it was.
     uid_next: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct ImapDeletions {
+    pub(crate) uids: Mutex<HashSet<u32>>,
+    /// Marked mails that Tuta already moved to Trash. They stay listed here
+    /// until its event arrives. UIDs are never reused.
+    pub(crate) trashed: Mutex<HashSet<u32>>,
+    // Serialize a purge with STORE and MOVE in this mailbox. Fetches and
+    // the event bus never wait for the remote operation.
+    pub(crate) writer: tokio::sync::Mutex<()>,
 }
 
 impl FolderState {
@@ -84,6 +97,8 @@ pub struct MailStore {
     body_fetch_cooldown: Mutex<HashMap<String, Instant>>,
     /// Bounded LRU of rendered bodies (see [`crate::body_cache`]).
     bodies: crate::body_cache::BodyCache,
+    /// Set by the syncer once the folder list and the cached mails are here.
+    loaded: watch::Sender<bool>,
 }
 
 impl MailStore {
@@ -99,7 +114,18 @@ impl MailStore {
             gen_counter: std::sync::atomic::AtomicU64::new(0),
             body_fetch_cooldown: Mutex::new(HashMap::new()),
             bodies: crate::body_cache::BodyCache::new(),
+            loaded: watch::channel(false).0,
         })
+    }
+
+    pub(crate) fn set_loaded(&self) {
+        self.loaded.send_replace(true);
+    }
+
+    /// Wait until the folder list and the cached mails are in memory. Before
+    /// that, the account looks empty.
+    pub(crate) async fn loaded(&self) {
+        let _ = self.loaded.subscribe().wait_for(|loaded| *loaded).await;
     }
 
     /// The bounded body cache. Wire the disk fallback once at startup with
@@ -172,6 +198,37 @@ impl MailStore {
             .get(folder_id)
             .map(|f| f.mails.len())
             .unwrap_or(0)
+    }
+
+    pub(crate) async fn imap_deletions(
+        &self,
+        folder_id: &str,
+        local: Option<&LocalStore>,
+    ) -> Result<Arc<ImapDeletions>, crate::store::StoreError> {
+        if let Some(flags) = self
+            .folders
+            .read()
+            .await
+            .get(folder_id)
+            .and_then(|f| f.deletions.clone())
+        {
+            return Ok(flags);
+        }
+        // Read the cache without locking every folder. A concurrent SELECT
+        // may have installed the shared marks while we were reading.
+        let uids = local
+            .map(|db| db.deleted_uids(folder_id))
+            .transpose()?
+            .unwrap_or_default();
+        let mut folders = self.folders.write().await;
+        let folder = folders.entry(folder_id.to_owned()).or_default();
+        let flags = folder.deletions.get_or_insert_with(|| {
+            Arc::new(ImapDeletions {
+                uids: Mutex::new(uids),
+                ..Default::default()
+            })
+        });
+        Ok(flags.clone())
     }
 
     pub async fn get_folder(&self, folder_id: &str) -> Vec<StoredMail> {
@@ -507,13 +564,18 @@ pub async fn run_syncer(
     // body is re-read from the encrypted `.eml.enc` on first use.
     store.bodies().set_local_store(local_store.clone());
 
-    // Fetch the folder list first; everything is keyed off it.
-    let (folders, folders_complete) = match retry(|| backend.folders_for_sync()).await {
-        Ok(listing) => (listing.items, listing.complete),
-        Err(e) => {
-            warn!("Could not load folder list: {e}");
-            (Vec::new(), false)
-        }
+    // Fetch the folder list first; everything is keyed off it. Ask until Tuta
+    // gives it: without folders there is no mailbox to serve.
+    let mut delay = Duration::ZERO;
+    let (folders, folders_complete) = loop {
+        let error = match backend.folders_for_sync().await {
+            Ok(listing) if !listing.items.is_empty() => break (listing.items, listing.complete),
+            Ok(_) => "no folder in it".to_string(),
+            Err(e) => e,
+        };
+        delay = backoff(delay);
+        warn!("Could not load folder list, retrying in {delay:?}: {error}");
+        tokio::time::sleep(delay).await;
     };
     publish_folder_list(&store, &local_store, folders.clone()).await;
 
@@ -527,6 +589,9 @@ pub async fn run_syncer(
             Err(e) => warn!("Failed to load cache for {}: {}", folder.imap_path, e),
         }
     }
+    // Mail clients can be served. They do not wait for the full sync below,
+    // which can take many minutes.
+    store.set_loaded();
 
     // We run a one-shot full **metadata** sync (the whole mail list of every
     // folder) when either:
@@ -1058,6 +1123,7 @@ async fn sync_folder_metadata(
     let Listing {
         items: new_mails,
         complete,
+        unreadable,
     } = retry(|| backend.mails_for_sync(folder)).await?;
 
     let existing = store.get_folder(&folder.id).await;
@@ -1136,21 +1202,23 @@ async fn sync_folder_metadata(
     Ok(Listing {
         items: metas_to_upsert.into_iter().map(|m| m.element_id).collect(),
         complete,
+        unreadable,
     })
 }
 
 /// Event-bus fallback refreshes just one folder. Startup defers pruning
 /// until it knows whether another folder contains a moved mail.
+/// The cursor may only advance past a complete listing.
 pub(crate) async fn sync_folder(
     store: &MailStore,
     local_store: &LocalStore,
     backend: &dyn MailBackend,
     folder: &FolderInfo,
-) -> Result<(), String> {
+) -> Result<Listing<String>, String> {
     let listing = sync_folder_metadata(store, local_store, backend, folder).await?;
     if !listing.complete {
         warn!("Partial folder refresh, keeping unlisted cached mail");
-        return Ok(());
+        return Ok(listing);
     }
     let current_ids: Vec<_> = listing.items.iter().map(String::as_str).collect();
     match local_store.delete_mails_not_in(&folder.id, &current_ids) {
@@ -1177,7 +1245,7 @@ pub(crate) async fn sync_folder(
         ),
     }
 
-    Ok(())
+    Ok(listing)
 }
 
 /// The mails `prefetch_details` covers: the newest `limit` of a folder, or all

@@ -161,6 +161,11 @@ On Linux, the desktop must support AppIndicator/StatusNotifier icons.
 GNOME may need the AppIndicator extension. If no tray host is available,
 closing the window exits normally instead of leaving an inaccessible app.
 
+To have the bridge ready when you log in to your computer, turn on **Start
+TutaBridge when I log in** in the settings. The app then starts in the tray
+and connects by itself. The window opens only if you have to sign in, if the
+bridge cannot start, or if the desktop has no tray.
+
 1. **Open TutaBridge** and sign in with your Tuta address. Password and 2FA are
    asked on the first run only; the session is saved to your OS keychain
    afterwards.
@@ -178,6 +183,12 @@ closing the window exits normally instead of leaving an inaccessible app.
 
 Keep TutaBridge running while you use your mail client. It is the local server
 the client talks to.
+
+**Deleting mail.** A message that your mail client marks as deleted, as
+Thunderbird does on Shift+Delete or when you move it to another account or to
+Local Folders, goes to the Tuta Trash right away, and you can still recover it
+there for 30 days. In Trash and Spam it stays until the folder is expunged, and
+is then deleted permanently: in Thunderbird, compact the folder.
 
 **mbsync (Maildir)** defaults to STARTTLS, which causes an `unexpected EOF`
 when connecting to TutaBridge. In your `IMAPAccount`, use `Port 1143` and

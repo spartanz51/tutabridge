@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod commands;
 mod logfile;
 mod tray;
@@ -9,7 +10,7 @@ use commands::BridgeState;
 use std::sync::Arc;
 use tauri::{Manager, WebviewWindowBuilder};
 use tokio::sync::Mutex;
-use tutabridge_core::bridge::BridgeHandle;
+use tutabridge_core::bridge::{BridgeHandle, BridgeStatus};
 use tutabridge_core::{bridge_password, config};
 
 fn main() {
@@ -30,18 +31,22 @@ fn main() {
     let stats_rx = handle.subscribe_stats();
     let activity_rx = handle.subscribe_activity();
     let shared = Arc::new(Mutex::new(handle));
+    let hidden = autostart::is_hidden(std::env::args_os());
 
     let app = tauri::Builder::default()
         // Reopening the launcher restores the background instance instead
         // of starting another bridge on the same IMAP/SMTP ports.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            tray::show_main_window(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !autostart::is_hidden(args) {
+                tray::show_main_window(app);
+            }
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(shared as BridgeState)
         .manage(commands::TotpState(std::sync::Mutex::new(None)))
+        .manage(autostart::env_for_restart())
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::save_config,
@@ -61,13 +66,20 @@ fn main() {
             update::get_app_version,
             update::pending_update,
             update::restart_app,
+            autostart::get_start_at_login,
+            autostart::set_start_at_login,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             log::info!("TutaBridge {} starting", tutabridge_core::VERSION);
             if let Some(path) = logfile::path() {
                 log::info!("Logging to {}", path.display());
             }
-            create_main_window(app)?;
+            create_main_window(app, !hidden)?;
+            // macOS gives the focus to an app that starts: hand it back.
+            #[cfg(target_os = "macos")]
+            if hidden {
+                app.hide()?;
+            }
             if let Err(error) = tray::setup(app) {
                 #[cfg(target_os = "macos")]
                 app.set_activation_policy(tauri::ActivationPolicy::Regular);
@@ -92,9 +104,18 @@ fn main() {
                 stream_stats(app_handle, stats_rx, stats_state).await;
             });
 
+            autostart::refresh();
+            let app_handle = app.handle().clone();
             let state = app.state::<BridgeState>().inner().clone();
             tauri::async_runtime::spawn(async move {
-                auto_start(state).await;
+                if hidden {
+                    tokio::join!(
+                        tray::show_window_without_tray(&app_handle),
+                        autostart::start_hidden(app_handle.clone(), state),
+                    );
+                } else {
+                    auto_start(&state).await;
+                }
             });
 
             Ok(())
@@ -118,10 +139,19 @@ fn main() {
     });
 }
 
-async fn auto_start(state: Arc<Mutex<BridgeHandle>>) {
+/// How a start with the saved session ended.
+enum AutoStart {
+    Started,
+    /// Tuta is out of reach for now.
+    RetryLater,
+    /// No session yet, or an error that waiting does not solve.
+    NeedsUser,
+}
+
+async fn auto_start(state: &BridgeState) -> AutoStart {
     let cfg = match config::load_config() {
         Ok(Some(cfg)) if !cfg.email.is_empty() => cfg,
-        _ => return,
+        _ => return AutoStart::NeedsUser,
     };
 
     // Ensure bridge password exists (so the UI can display it)
@@ -130,23 +160,34 @@ async fn auto_start(state: Arc<Mutex<BridgeHandle>>) {
         Err(e) => {
             let msg = format!("Bridge password setup failed: {e}");
             state.lock().await.fail_start(msg).await;
-            return;
+            return AutoStart::NeedsUser;
         }
     };
 
     let store = state.lock().await.session_store(&cfg);
     match store.load().await {
         Ok(Some(_)) => {}
-        Ok(None) => return,
+        Ok(None) => return AutoStart::NeedsUser,
         Err(e) => {
             log::warn!("Auto-start failed: {e}");
-            return;
+            return AutoStart::NeedsUser;
         }
     }
 
     let mut handle = state.lock().await;
-    if let Err(e) = handle.start(cfg, None, Some(bridge_pw), None).await {
-        log::warn!("Auto-start failed: {e}");
+    if handle.status().await == BridgeStatus::Running {
+        return AutoStart::Started;
+    }
+    match handle.start(cfg, None, Some(bridge_pw), None).await {
+        Ok(()) => AutoStart::Started,
+        Err(e) => {
+            log::warn!("Auto-start failed: {e}");
+            if handle.can_retry_start() {
+                AutoStart::RetryLater
+            } else {
+                AutoStart::NeedsUser
+            }
+        }
     }
 }
 
@@ -227,7 +268,7 @@ async fn stream_activity(
 /// configured 700 × 520 is right on a laptop and a thumbnail on a 4K
 /// monitor. Set the final size before creation: GTK resizes asynchronously,
 /// so centering immediately after set_size() would use stale dimensions.
-fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
+fn create_main_window(app: &tauri::App, visible: bool) -> tauri::Result<()> {
     let mut config = app
         .config()
         .app
@@ -236,6 +277,7 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
         .find(|window| window.label == "main")
         .expect("main window configuration is missing")
         .clone();
+    config.visible = visible;
     // Wayland may have no primary monitor, and a hidden window cannot tell
     // us which monitor it is on yet. Enumerate outputs as a fallback.
     let monitor = match app.primary_monitor()? {

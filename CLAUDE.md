@@ -15,7 +15,8 @@ Tuta WS  ──► Event bus ──► Event handler ────────┘
 
 - **Startup** (`sync.rs`): the syncer loads the folder list and the encrypted
   disk cache into the `MailStore`, runs a full metadata sync only on first
-  launch or migration, then signals `startup_done`.
+  launch or migration, then signals `startup_done`. A mail client that signs
+  in before the cache is loaded gets its answer once it is.
 - **Realtime** (`event_handler.rs`): the event bus (WebSocket, `crates/tuta`)
   delivers entity updates, catch-up included. The handler holds them until
   the syncer's startup is done (#44), then applies them to memory and disk.

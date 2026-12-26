@@ -248,6 +248,23 @@ impl LocalStore {
             );
             INSERT OR REPLACE INTO store_meta(key, value) VALUES ('schema_version', '{SCHEMA_VERSION}');"
         ))?;
+        // Add the local IMAP flag without resetting existing UIDs, bodies or
+        // event cursors. The flag belongs to a placement, not to the Tuta mail.
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('mails') WHERE name = 'imap_deleted'")?
+            .exists([])?
+        {
+            conn.execute_batch(
+                "ALTER TABLE mails ADD COLUMN imap_deleted INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_imap_deleted ON mails(folder_id, uid)
+                WHERE imap_deleted = 1;
+             CREATE TRIGGER IF NOT EXISTS clear_imap_deleted AFTER UPDATE OF folder_id, uid ON mails
+                WHEN OLD.imap_deleted = 1 AND (OLD.folder_id != NEW.folder_id OR OLD.uid != NEW.uid)
+                BEGIN UPDATE mails SET imap_deleted = 0 WHERE element_id = NEW.element_id; END;",
+        )?;
         debug!("LocalStore opened at {}", db_path.display());
 
         Ok(Self {
@@ -273,6 +290,40 @@ impl LocalStore {
     /// that predates this value keeps 1, the value it was always served with.
     pub fn uid_validity(&self) -> Result<u32, StoreError> {
         stored_uid_validity(&self.conn.lock().unwrap())
+    }
+
+    pub(crate) fn deleted_uids(&self, folder: &str) -> Result<HashSet<u32>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare_cached("SELECT uid FROM mails WHERE folder_id = ?1 AND imap_deleted = 1")?;
+        let rows = stmt.query_map([folder], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn set_imap_deleted(
+        &self,
+        folder: &str,
+        mails: &[(u32, &str)],
+        deleted: bool,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE mails SET imap_deleted = ?1
+                 WHERE element_id = ?2 AND folder_id = ?3 AND uid = ?4",
+            )?;
+            for &(uid, id) in mails {
+                let changed = stmt.execute(rusqlite::params![deleted, id, folder, uid])?;
+                // A move may already have removed the source row. Never
+                // acknowledge a new mark that cannot survive a restart.
+                if deleted && changed == 0 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Read a value from the generic `store_meta` key-value table.
@@ -1653,6 +1704,65 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tutabridge_test_{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn deleted_mark_migration_preserves_existing_cache_and_cursors() {
+        let dir = fresh_dir();
+        let store = reopen(&dir, 3);
+        let validity = store.uid_validity().unwrap();
+        let mut m = meta("a", "inbox", 1);
+        m.uid = store.allocate_folder_uids("inbox", &["a"]).unwrap()["a"] as i64;
+        store.upsert_mail_metadata(&m).unwrap();
+        store.set_event_bus_batch_id("g", "batch").unwrap();
+        // Recreate the previous schema without invalidating the cache.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER clear_imap_deleted;
+             DROP INDEX idx_imap_deleted;
+             ALTER TABLE mails DROP COLUMN imap_deleted;",
+            )
+            .unwrap();
+        drop(store);
+
+        let store = reopen(&dir, 3);
+        assert_eq!(store.uid_validity().unwrap(), validity);
+        assert_eq!(store.folder_next_uid("inbox").unwrap(), 2);
+        assert_eq!(store.load_folder_metadata("inbox").unwrap()[0].uid, 1);
+        assert_eq!(store.load_event_bus_state().unwrap()["g"], "batch");
+        assert!(store.deleted_uids("inbox").unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleted_mark_belongs_to_one_folder_and_uid() {
+        let store = open_memory_store();
+        let mut m = meta("a", "inbox", 1);
+        m.uid = 7;
+        store.upsert_mail_metadata(&m).unwrap();
+        // A stale selection must not leave the first half of a STORE marked.
+        assert!(store
+            .set_imap_deleted("inbox", &[(7, "a"), (8, "missing")], true)
+            .is_err());
+        assert!(store.deleted_uids("inbox").unwrap().is_empty());
+        store.set_imap_deleted("inbox", &[(7, "a")], true).unwrap();
+        m.unread = false;
+        store
+            .upsert_mail_metadata_batch(std::slice::from_ref(&m))
+            .unwrap();
+        assert!(store.deleted_uids("inbox").unwrap().contains(&7));
+        m.folder_id = "trash".into();
+        store.upsert_mail_metadata(&m).unwrap();
+        assert!(store.deleted_uids("inbox").unwrap().is_empty());
+        assert!(store.deleted_uids("trash").unwrap().is_empty());
+        store.set_imap_deleted("trash", &[(7, "a")], true).unwrap();
+        m.uid = 8;
+        store.upsert_mail_metadata_batch(&[m]).unwrap();
+        assert!(store.deleted_uids("trash").unwrap().is_empty());
     }
 
     #[test]
