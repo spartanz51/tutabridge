@@ -2,6 +2,7 @@
 //! SDK: the event bus client, the folder tree, mail operations and the
 //! `MailSetEntry` id codec.
 use tutasdk::{date, entities, util, CustomId, GeneratedId};
+pub mod calendar;
 pub mod event_bus;
 #[cfg(test)]
 mod fixtures;

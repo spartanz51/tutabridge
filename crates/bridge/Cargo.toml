@@ -48,6 +48,7 @@ hex = "0.4"
 # dependencies without its default `jetscii` feature (SIMD, unsafe).
 html5gum = { version = "0.8.4", default-features = false }
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing", "macros"] }
+time-tz = { version = "2.0.0", features = ["db", "posix-tz"] }
 # Reads messages: the MIME structure of rendered ones, and everything a
 # submitted one carries. `full_encoding` adds the multi-byte charsets.
 mail-parser = { version = "0.11", default-features = false, features = ["full_encoding"] }

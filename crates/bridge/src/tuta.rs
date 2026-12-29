@@ -295,6 +295,11 @@ pub struct TutaSession {
     /// Bearer token issued at login; used to authenticate REST requests and
     /// the realtime event-bus WebSocket query string.
     pub access_token: String,
+    /// Tuta API base URL (e.g. `https://app.tuta.com`) used by extensions that
+    /// call entity REST endpoints directly (such as `CalendarExtensions`).
+    pub api_url: String,
+    /// Shared rate-governed REST client backing `logged_in`.
+    rest_client: Arc<dyn RestClient>,
     /// Attachments we just sent to ourselves over SMTP, indexed by
     /// `(subject + sender + first_recipient)`. The Inbox copy of a
     /// self-sent mail can take an indefinite amount of time to surface a
@@ -1495,6 +1500,89 @@ impl MailBackend for TutaSession {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::caldav::store::CalendarBackend for TutaSession {
+    async fn list_calendars(&self) -> Result<Vec<tutabridge_tuta::calendar::CalendarInfo>, String> {
+        tutabridge_tuta::calendar::CalendarExtensions::new(
+            self.logged_in.clone(),
+            self.rest_client.clone(),
+            self.api_url.clone(),
+            self.access_token.clone(),
+        )
+        .list_calendars()
+        .await
+        .map_err(|e| format!("{e}"))
+    }
+
+    async fn load_events(
+        &self,
+        calendar: &tutabridge_tuta::calendar::CalendarInfo,
+    ) -> Result<Vec<tutasdk::entities::generated::tutanota::CalendarEvent>, String> {
+        tutabridge_tuta::calendar::CalendarExtensions::new(
+            self.logged_in.clone(),
+            self.rest_client.clone(),
+            self.api_url.clone(),
+            self.access_token.clone(),
+        )
+        .load_events(calendar)
+        .await
+        .map_err(|e| format!("{e}"))
+    }
+
+    async fn load_user_alarms(
+        &self,
+    ) -> Result<Vec<tutasdk::entities::generated::sys::UserAlarmInfo>, String> {
+        tutabridge_tuta::calendar::CalendarExtensions::new(
+            self.logged_in.clone(),
+            self.rest_client.clone(),
+            self.api_url.clone(),
+            self.access_token.clone(),
+        )
+        .load_user_alarms()
+        .await
+        .map_err(|e| format!("{e}"))
+    }
+
+    async fn replace_events(
+        &self,
+        calendar: &tutabridge_tuta::calendar::CalendarInfo,
+        old_ids: &[tutasdk::IdTupleCustom],
+        new_events: Vec<(
+            tutasdk::entities::generated::tutanota::CalendarEvent,
+            Vec<tutabridge_tuta::calendar::AlarmTemplate>,
+        )>,
+    ) -> Result<
+        (
+            Vec<tutasdk::entities::generated::tutanota::CalendarEvent>,
+            Vec<tutasdk::entities::generated::sys::UserAlarmInfo>,
+        ),
+        String,
+    > {
+        tutabridge_tuta::calendar::CalendarExtensions::new(
+            self.logged_in.clone(),
+            self.rest_client.clone(),
+            self.api_url.clone(),
+            self.access_token.clone(),
+        )
+        .replace_events(calendar, old_ids, new_events)
+        .await
+        .map_err(|e| format!("{e}"))
+    }
+
+    async fn delete_events(&self, event_ids: &[tutasdk::IdTupleCustom]) -> Result<(), String> {
+        let ext = tutabridge_tuta::calendar::CalendarExtensions::new(
+            self.logged_in.clone(),
+            self.rest_client.clone(),
+            self.api_url.clone(),
+            self.access_token.clone(),
+        );
+        for id in event_ids {
+            ext.delete_event(id).await.map_err(|e| format!("{e}"))?;
+        }
+        Ok(())
+    }
+}
+
 struct DiskFileClient {
     base_dir: std::path::PathBuf,
 }
@@ -1649,7 +1737,7 @@ pub async fn login_with_persistence(
     let rest_client: Arc<dyn RestClient> =
         Arc::new(crate::governed_client::GovernedRestClient::new(raw_client));
     let file_client: Arc<dyn FileClient> = Arc::new(DiskFileClient::new());
-    let sdk = Sdk::new_without_suspension(cfg.api_url.clone(), rest_client, file_client);
+    let sdk = Sdk::new_without_suspension(cfg.api_url.clone(), rest_client.clone(), file_client);
 
     if let Some(credentials) = credentials {
         if persistence == PersistencePolicy::PreserveExistingRequired {
@@ -1664,6 +1752,8 @@ pub async fn login_with_persistence(
                     logged_in,
                     email: cfg.email.clone(),
                     access_token,
+                    api_url: cfg.api_url.clone(),
+                    rest_client,
                     self_send_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                     sent_id_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                     message_ids: std::sync::OnceLock::new(),
@@ -1780,6 +1870,8 @@ pub async fn login_with_persistence(
         logged_in,
         email: cfg.email.clone(),
         access_token: credentials.access_token,
+        api_url: cfg.api_url.clone(),
+        rest_client,
         self_send_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         sent_id_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         message_ids: std::sync::OnceLock::new(),
