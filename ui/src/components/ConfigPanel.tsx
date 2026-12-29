@@ -32,6 +32,8 @@ export function ConfigPanel({
   const [email, setEmail] = useState("");
   const [imapPort, setImapPort] = useState(1143);
   const [smtpPort, setSmtpPort] = useState(1025);
+  const [caldavEnabled, setCaldavEnabled] = useState(false);
+  const [caldavPort, setCaldavPort] = useState(5232);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [apiUrl, setApiUrl] = useState("https://app.tuta.com");
   const [syncLimit, setSyncLimit] = useState(500);
@@ -52,6 +54,8 @@ export function ConfigPanel({
       setEmail(config.email);
       setImapPort(config.imap_port);
       setSmtpPort(config.smtp_port);
+      setCaldavEnabled(config.caldav_enabled ?? false);
+      setCaldavPort(config.caldav_port ?? 5232);
       setApiUrl(config.api_url);
       setFetchAll(config.sync_limit === 0);
       setSyncLimit(config.sync_limit === 0 ? 500 : config.sync_limit);
@@ -72,7 +76,7 @@ export function ConfigPanel({
   // makes that message stale.
   useEffect(() => {
     setSaveError(null);
-  }, [email, imapPort, smtpPort, apiUrl, syncLimit, fetchAll, mcpPermission, mcpPort, autoUpdate, startAtLogin]);
+  }, [email, imapPort, smtpPort, caldavEnabled, caldavPort, apiUrl, syncLimit, fetchAll, mcpPermission, mcpPort, autoUpdate, startAtLogin]);
 
   const isRunning = status === "Running" || status === "Starting";
 
@@ -83,6 +87,7 @@ export function ConfigPanel({
       ["IMAP", imapPort],
       ["SMTP", smtpPort],
     ];
+    if (caldavEnabled) ports.push(["CalDAV", caldavPort]);
     if (mcpPermission !== "disabled") ports.push(["MCP", mcpPort]);
     for (const [name, port] of ports) {
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -106,6 +111,8 @@ export function ConfigPanel({
         email,
         imap_port: imapPort,
         smtp_port: smtpPort,
+        caldav_enabled: caldavEnabled,
+        caldav_port: caldavPort,
         api_url: apiUrl,
         sync_limit: fetchAll ? 0 : syncLimit,
         mcp_permission: mcpPermission,
@@ -227,6 +234,30 @@ export function ConfigPanel({
                   onChange={(e) => setSmtpPort(Number(e.target.value))}
                 />
               </div>
+            </div>
+            <div className="form-group">
+              <label className="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={caldavEnabled}
+                  onChange={(e) => setCaldavEnabled(e.target.checked)}
+                />
+                <span>Enable Calendar (CalDAV)</span>
+              </label>
+              <small className="field-hint">
+                Expose Tuta calendars over local HTTPS (CalDAV) for Thunderbird
+                and other calendar clients.
+              </small>
+              {caldavEnabled && (
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={caldavPort}
+                  onChange={(e) => setCaldavPort(Number(e.target.value))}
+                  placeholder="CalDAV port"
+                />
+              )}
             </div>
             <div className="form-group">
               <label>API URL</label>

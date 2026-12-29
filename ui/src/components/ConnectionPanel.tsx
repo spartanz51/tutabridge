@@ -65,6 +65,27 @@ export function ConnectionPanel({
         </div>
       </div>
 
+      {config.caldav_enabled && (
+        <div className="settings-card">
+          <div className="settings-section">
+            <h3>Calendar (CalDAV)</h3>
+            <div className="settings-grid">
+              <span className="setting-key">URL</span>
+              <code
+                className="setting-val copyable"
+                onClick={() =>
+                  copyToClipboard(`https://127.0.0.1:${config.caldav_port}/dav/`)
+                }
+              >
+                https://127.0.0.1:{config.caldav_port}/dav/
+              </code>
+              <span className="setting-key">Security</span>
+              <code className="setting-val">SSL/TLS</code>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="settings-card">
         <div className="settings-section">
           <h3>Authentication</h3>

@@ -7,8 +7,8 @@ mod shutdown;
 use cli::{Command, LoginMode};
 use std::sync::Arc;
 use tutabridge_core::{
-    backup, bridge as bridge_helpers, bridge_password, config, event_handler, imap, mcp, smtp,
-    store::LocalStore, sync, tls, tuta, VERSION,
+    backup, bridge as bridge_helpers, bridge_password, caldav, config, event_handler, imap, mcp,
+    smtp, store::LocalStore, sync, tls, tuta, VERSION,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -340,7 +340,12 @@ async fn serve_bridge(
     session.attach_message_id_index(local_store.clone());
     session.set_strict_threading(cfg.strict_threading);
 
-    let backend: Arc<dyn tuta::MailBackend> = Arc::new(session);
+    let session = Arc::new(session);
+    let backend: Arc<dyn tuta::MailBackend> = session.clone();
+    let cal_backend: Arc<dyn caldav::store::CalendarBackend> = session;
+    let caldav_store = cfg
+        .caldav_enabled
+        .then(|| Arc::new(caldav::store::CalendarStore::new()));
 
     let store = sync::MailStore::new();
     store.set_uid_validity(
@@ -351,6 +356,7 @@ async fn serve_bridge(
     let mut background = tokio::task::JoinSet::new();
 
     let imap_tls = tls_acceptor.clone();
+    let caldav_tls = tls_acceptor.clone();
     let smtp_tls = tls_acceptor;
 
     let pw = Some(bridge_password.clone());
@@ -413,6 +419,7 @@ async fn serve_bridge(
         startup_done_rx,
         shutdown_rx.clone(),
         None,
+        caldav_store.clone(),
     ));
     let imap_server = imap::serve(
         cfg.imap_addr(),
@@ -438,11 +445,32 @@ async fn serve_bridge(
     background.spawn(async move {
         let _ = mcp_server.await;
     });
+    if cfg.caldav_enabled {
+        let addr = cfg.caldav_addr();
+        let cal_store = caldav_store
+            .clone()
+            .unwrap_or_else(|| Arc::new(caldav::store::CalendarStore::new()));
+        let email = cfg.email.clone();
+        let cal_pw = pw.clone();
+        background.spawn(async move {
+            if let Err(e) =
+                caldav::serve(addr, cal_backend, cal_store, email, caldav_tls, cal_pw).await
+            {
+                warn!("CalDAV server exited: {e}");
+            }
+        });
+    }
     let smtp_server = smtp::serve(cfg.smtp_addr(), backend.clone(), smtp_tls, pw);
 
     info!("Bridge is running. Configure Thunderbird with:");
     info!("  IMAP listening: {} (SSL/TLS)", cfg.imap_addr());
     info!("  SMTP listening: {} (SSL/TLS)", cfg.smtp_addr());
+    if cfg.caldav_enabled {
+        info!(
+            "  CalDAV URL:     https://{}/dav/ (SSL/TLS)",
+            cfg.caldav_addr()
+        );
+    }
     info!("  Username: {}", cfg.email);
     info!("  Password: ******** (run 'tutabridge password' to view)");
     info!("  Accept the self-signed certificate when prompted");

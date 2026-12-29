@@ -5,6 +5,10 @@ export interface Config {
   email: string;
   imap_port: number;
   smtp_port: number;
+  /** Expose Tuta calendars over a local CalDAV HTTPS server. */
+  caldav_enabled: boolean;
+  /** Port the local CalDAV HTTPS server listens on. */
+  caldav_port: number;
   api_url: string;
   /** Max mails synced per folder; 0 = fetch all. */
   sync_limit: number;

@@ -45,6 +45,14 @@ const MAIL_SET_ENTRY_TYPE_ID: i64 = 1450;
 /// `MailSet` entity — the folder itself (custom folders are created /
 /// renamed / deleted by mutating MailSet entries).
 const MAIL_SET_TYPE_ID: i64 = 429;
+/// `CalendarEvent` entity (see `tuta-sdk/.../entities/generated/tutanota.rs`).
+const CALENDAR_EVENT_TYPE_ID: i64 = 933;
+/// `UserSettingsGroupRoot` entity (holds per-calendar names/colors).
+const USER_SETTINGS_GROUP_ROOT_TYPE_ID: i64 = 972;
+/// Application tag for Tuta's system entities (`GroupInfo`).
+const SYS_APP: &str = "sys";
+/// `GroupInfo` entity (calendar group rename/add/remove).
+const GROUP_INFO_TYPE_ID: i64 = 14;
 
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
@@ -129,6 +137,7 @@ pub async fn run_event_handler(
     mut startup_done: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
     activity: Option<crate::activity::Activity>,
+    calendar_store: Option<Arc<crate::caldav::store::CalendarStore>>,
 ) {
     info!("Event handler started");
     // Hold events until the syncer has loaded the cache (and run its full
@@ -166,9 +175,20 @@ pub async fn run_event_handler(
             }
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
+                if let (Some(cal_store), EventBusMessage::EntityUpdate(batch)) =
+                    (&calendar_store, &msg)
+                {
+                    invalidate_calendars_for_batch(cal_store, batch);
+                }
                 let new_mail = process(
-                    &store, &local_store, &*backend, &last_batch_ids, &mut recovery, msg,
-                ).await;
+                    &store,
+                    &local_store,
+                    &*backend,
+                    &last_batch_ids,
+                    &mut recovery,
+                    msg,
+                )
+                .await;
                 if let Some(activity) = &activity {
                     for folder in new_mail {
                         activity.emit(crate::activity::ActivityEvent::NewMail { folder });
@@ -378,6 +398,23 @@ fn bucket_updates(updates: &[EntityUpdateEvent]) -> Bucketed<'_> {
         }
     }
     out
+}
+
+/// Mark cached calendars stale when a WebSocket batch carries calendar event
+/// or calendar metadata updates.
+fn invalidate_calendars_for_batch(
+    cal_store: &crate::caldav::store::CalendarStore,
+    batch: &EntityUpdateBatch,
+) {
+    for ev in &batch.updates {
+        if ev.application == TUTANOTA_APP && ev.type_id == CALENDAR_EVENT_TYPE_ID {
+            cal_store.mark_calendar_dirty(&batch.group_id);
+        } else if (ev.application == TUTANOTA_APP && ev.type_id == USER_SETTINGS_GROUP_ROOT_TYPE_ID)
+            || (ev.application == SYS_APP && ev.type_id == GROUP_INFO_TYPE_ID)
+        {
+            cal_store.mark_all_dirty();
+        }
+    }
 }
 
 /// A Mail+details pair recovered by inline-decrypting a Mail CREATE event
@@ -1568,6 +1605,7 @@ pub(crate) mod startup_tests {
             ready,
             shutdown,
             None,
+            None,
         ));
         tx.send(arrival()).await.unwrap();
         tx.send(batch("group", "b2", vec![])).await.unwrap();
@@ -1975,6 +2013,7 @@ pub(crate) mod startup_tests {
             startup_rx,
             shutdown_rx,
             None,
+            None,
         ));
 
         let t = Instant::now();
@@ -2067,6 +2106,7 @@ pub(crate) mod startup_tests {
             event_rx,
             startup_rx,
             shutdown_rx,
+            None,
             None,
         ));
 

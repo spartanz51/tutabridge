@@ -7,6 +7,13 @@ pub struct Config {
     pub email: String,
     pub imap_port: u16,
     pub smtp_port: u16,
+    /// Expose Tuta calendars over a local HTTPS CalDAV server (Thunderbird,
+    /// Apple Calendar, etc.). Disabled by default until enabled in settings.
+    #[serde(default)]
+    pub caldav_enabled: bool,
+    /// Port the CalDAV HTTPS server listens on (follows `bind_addr`).
+    #[serde(default = "default_caldav_port")]
+    pub caldav_port: u16,
     /// Address for the mail listeners only. MCP always remains on loopback.
     /// Kept outside EditableSettings so desktop saves preserve manual values.
     #[serde(
@@ -59,6 +66,10 @@ pub struct EditableSettings {
     pub email: String,
     pub imap_port: u16,
     pub smtp_port: u16,
+    #[serde(default)]
+    pub caldav_enabled: bool,
+    #[serde(default = "default_caldav_port")]
+    pub caldav_port: u16,
     pub api_url: String,
     pub sync_limit: usize,
     pub mcp_permission: McpPermission,
@@ -111,6 +122,9 @@ fn default_mcp_port() -> u16 {
     1944
 }
 
+fn default_caldav_port() -> u16 {
+    5232
+}
 fn default_api_url() -> String {
     "https://app.tuta.com".to_string()
 }
@@ -128,12 +142,19 @@ impl Config {
         SocketAddr::new(self.bind_addr, self.smtp_port)
     }
 
+    pub fn caldav_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind_addr, self.caldav_port)
+    }
+
     /// The listening ports must be usable and distinct. Two services on one
     /// port make the second bind fail at start; port 0 makes the system pick
     /// a random port no mail client would ever find. The MCP port only counts
     /// when the MCP server is enabled.
     pub fn validate_ports(&self) -> Result<(), String> {
         let mut ports = vec![("IMAP", self.imap_port), ("SMTP", self.smtp_port)];
+        if self.caldav_enabled {
+            ports.push(("CalDAV", self.caldav_port));
+        }
         if self.mcp_permission != McpPermission::Disabled {
             ports.push(("MCP", self.mcp_port));
         }
@@ -159,6 +180,8 @@ impl Default for Config {
             email: String::new(),
             imap_port: 1143,
             smtp_port: 1025,
+            caldav_enabled: false,
+            caldav_port: default_caldav_port(),
             bind_addr: default_bind_addr(),
             api_url: default_api_url(),
             bridge_password: None,
@@ -337,6 +360,28 @@ mod tests {
     }
 
     #[test]
+    fn the_caldav_port_only_counts_when_caldav_is_enabled() {
+        let mut cfg = Config {
+            caldav_enabled: false,
+            caldav_port: 1143,
+            ..Config::default()
+        };
+        assert_eq!(cfg.validate_ports(), Ok(()));
+        cfg.caldav_enabled = true;
+        assert_eq!(
+            cfg.validate_ports(),
+            Err("IMAP and CalDAV ports must differ (both are 1143)".to_string())
+        );
+        cfg.caldav_port = 0;
+        assert_eq!(
+            cfg.validate_ports(),
+            Err("CalDAV port must be between 1 and 65535".to_string())
+        );
+        cfg.caldav_port = 5232;
+        assert_eq!(cfg.validate_ports(), Ok(()));
+    }
+
+    #[test]
     fn test_default_config() {
         let cfg = Config::default();
         assert_eq!(cfg.email, "");
@@ -470,6 +515,8 @@ strict_threading = true
             email: "roundtrip@tuta.com".to_string(),
             imap_port: 2143,
             smtp_port: 2025,
+            caldav_enabled: true,
+            caldav_port: 6232,
             bind_addr: "::1".parse().unwrap(),
             api_url: "https://app.tuta.com".to_string(),
             bridge_password: None,

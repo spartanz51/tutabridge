@@ -7,7 +7,7 @@ use crate::session_store::SessionStore;
 use crate::store::LocalStore;
 use crate::sync::{self, MailStore};
 use crate::tuta::{self, MailBackend, TwoFactorCallback};
-use crate::{imap, smtp, tls};
+use crate::{caldav, imap, smtp, tls};
 
 /// Identifier the server uses for telemetry/rate-limit bucketing.
 pub const CLIENT_NAME: &str = "tutabridge";
@@ -300,6 +300,14 @@ impl BridgeHandle {
             Ok(listener) => listener,
             Err(msg) => return Err(self.start_failed(msg).await),
         };
+        let caldav_listener = if config.caldav_enabled {
+            match crate::net::bind("CalDAV", config.caldav_addr()).await {
+                Ok(listener) => Some(listener),
+                Err(msg) => return Err(self.start_failed(msg).await),
+            }
+        } else {
+            None
+        };
         // The MCP server is optional, but once the user has turned it on a
         // port another application holds must not leave it silently absent.
         let mcp_listener = if config.mcp_permission.is_enabled() {
@@ -312,6 +320,12 @@ impl BridgeHandle {
         };
         self.emit_log(&format!("IMAP listening on {}", config.imap_addr()));
         self.emit_log(&format!("SMTP listening on {}", config.smtp_addr()));
+        if config.caldav_enabled {
+            self.emit_log(&format!(
+                "CalDAV listening on https://{}/dav/",
+                config.caldav_addr()
+            ));
+        }
 
         self.emit_log(&format!("Authenticating as {}...", config.email));
         let session_store = self.session_store(&config);
@@ -379,7 +393,13 @@ impl BridgeHandle {
         session.attach_message_id_index(local_store.clone());
         session.set_strict_threading(config.strict_threading);
 
-        let backend: Arc<dyn MailBackend> = Arc::new(session);
+        let session = Arc::new(session);
+        let backend: Arc<dyn MailBackend> = session.clone();
+        let cal_backend: Arc<dyn caldav::store::CalendarBackend> = session;
+        let caldav_store = config
+            .caldav_enabled
+            .then(|| Arc::new(caldav::store::CalendarStore::new()));
+        let user_email = config.email.clone();
         let store = MailStore::new();
         store.set_uid_validity(uid_validity);
         self.store = Some(store.clone());
@@ -489,6 +509,7 @@ impl BridgeHandle {
 
         let task = tokio::spawn(async move {
             let imap_tls = tls_acceptor.clone();
+            let caldav_tls = tls_acceptor.clone();
             let smtp_tls = tls_acceptor;
 
             // mpsc channel from event bus -> handler.
@@ -528,6 +549,7 @@ impl BridgeHandle {
                 startup_done_rx,
                 shutdown_sync_rx.clone(),
                 Some(activity.clone()),
+                caldav_store.clone(),
             ));
             let mut imap_handle = tokio::spawn(imap::serve_listener(
                 imap_listener,
@@ -550,6 +572,19 @@ impl BridgeHandle {
                     pw.clone(),
                     mcp_permission,
                     shutdown_sync_rx.clone(),
+                ))
+            });
+            let caldav_handle = caldav_listener.map(|listener| {
+                let store = caldav_store
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(caldav::store::CalendarStore::new()));
+                tokio::spawn(caldav::serve_listener(
+                    listener,
+                    cal_backend,
+                    store,
+                    user_email,
+                    caldav_tls,
+                    pw.clone(),
                 ))
             });
             let mut smtp_handle = tokio::spawn(smtp::serve_listener(
@@ -584,6 +619,9 @@ impl BridgeHandle {
             if let Some(h) = &mcp_handle {
                 h.abort();
             }
+            if let Some(h) = &caldav_handle {
+                h.abort();
+            }
             smtp_handle.abort();
             if !syncer_handle.is_finished() {
                 let _ = syncer_handle.await;
@@ -602,6 +640,9 @@ impl BridgeHandle {
             }
             // Its listener too, or a restart finds the MCP port still taken.
             if let Some(h) = mcp_handle {
+                let _ = h.await;
+            }
+            if let Some(h) = caldav_handle {
                 let _ = h.await;
             }
             *status.write().await = match server_failure {
