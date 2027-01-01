@@ -1,4 +1,5 @@
 use log::{debug, info};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -2067,16 +2068,22 @@ fn parse_store_args(args: &str) -> Option<(&str, StoreFlags<'_>)> {
     ))
 }
 
+/// The keyword Thunderbird gives a tag of this name (`nsMsgTagService::AddTag`),
+/// so a label matches its tag. Thunderbird lowercases it; keywords ignore case.
 fn label_keyword(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_graphic() && !"(){%*\"\\]".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    let mut keyword = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_graphic() && !b"=()[]{}%*\"\\<>;&".contains(&byte) {
+            keyword.push(byte as char);
+        } else {
+            keyword.push_str(&format!("={byte:02x}"));
+        }
+    }
+    // Thunderbird replaces a longer key with a hash of the name.
+    if keyword.len() > 50 {
+        return format!("&x-moz-{}", hex::encode(&Sha256::digest(name)[..16]));
+    }
+    keyword
 }
 
 fn label_keywords(labels: &[LabelInfo]) -> Vec<(IdTupleGenerated, String)> {
@@ -4631,10 +4638,12 @@ pub(crate) mod tests {
         for (name, keyword) in [
             ("Work", "Work"),
             ("Triage/Receipts", "Triage/Receipts"),
-            ("In Progress", "In_Progress"),
-            ("(\"work\")", "__work__"),
-            ("café🙂", "caf__"),
-            ("\t{%*\\]\x7f", "_______"),
+            ("In Progress", "In=20Progress"),
+            ("In_Progress", "In_Progress"),
+            ("(\"work\")", "=28=22work=22=29"),
+            ("café🙂", "caf=c3=a9=f0=9f=99=82"),
+            ("\t{}%*\\[]\x7f", "=09=7b=7d=25=2a=5c=5b=5d=7f"),
+            ("a=b<c>;&", "a=3db=3cc=3e=3b=26"),
             ("", ""),
         ] {
             assert_eq!(label_keyword(name), keyword);
@@ -4642,15 +4651,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn long_label_names_map_to_a_hash() {
+        let longest = "a".repeat(50);
+        assert_eq!(label_keyword(&longest), longest);
+        assert_eq!(
+            label_keyword(&"a".repeat(51)),
+            "&x-moz-bfc5fe0e360152ca98c50fab4ed7e307"
+        );
+        // 9 letters, 54 characters once encoded.
+        assert_eq!(
+            label_keyword("Квитанции"),
+            "&x-moz-55d2378694a86a9c5771fbea36653f13"
+        );
+    }
+
+    #[test]
+    fn deleting_a_label_keeps_the_keywords_of_the_others() {
+        let labels = [label("a", "Отчёт"), label("b", "Архив")];
+        let before = label_keywords(&labels);
+        assert_eq!(label_keywords(&labels[1..]), before[1..]);
+    }
+
+    #[test]
     fn label_keyword_collisions_are_resolved_by_id_and_ignore_case() {
         let labels = [
-            label("d", "In_Progress_2"),
-            label("c", "in progress"),
-            label("b", "In_Progress"),
-            label("a", "In Progress"),
+            label("d", "Work_2"),
+            label("c", "WORK"),
+            label("b", "work"),
+            label("a", "Work"),
             label("e", ""),
-            label("f", "Work"),
-            label("g", "work"),
+            label("f", "In Progress"),
+            label("g", "In_Progress"),
         ];
         let pairs = label_keywords(&labels);
         assert_eq!(
@@ -4659,12 +4690,12 @@ pub(crate) mod tests {
                 .map(|(id, name)| (id.element_id.as_str(), name.as_str()))
                 .collect::<Vec<_>>(),
             [
-                ("a", "In_Progress"),
-                ("b", "In_Progress_3"),
-                ("c", "in_progress_4"),
-                ("d", "In_Progress_2"),
-                ("f", "Work"),
-                ("g", "work_2"),
+                ("a", "Work"),
+                ("b", "work_3"),
+                ("c", "WORK_4"),
+                ("d", "Work_2"),
+                ("f", "In=20Progress"),
+                ("g", "In_Progress"),
             ]
         );
     }
@@ -4683,23 +4714,25 @@ pub(crate) mod tests {
         store.set_labels(vec![receipts, work.clone()]).await;
         session.handle_command("a LOGIN user pass").await;
 
-        let flags = "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft In_Progress Triage/Receipts)\r\n";
+        let flags = "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft In=20Progress Triage/Receipts)\r\n";
         let select = session.handle_command("b SELECT INBOX").await;
         assert!(select.iter().any(|line| line == flags));
-        assert!(select.iter().any(|line| line == "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted In_Progress Triage/Receipts)] Limited\r\n"));
+        assert!(select.iter().any(|line| line == "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted In=20Progress Triage/Receipts)] Limited\r\n"));
         let fetch = session.handle_command("c FETCH 1:2 FLAGS").await;
         assert_eq!(
             fetch[0],
-            "* 1 FETCH (FLAGS (\\Seen In_Progress Triage/Receipts))\r\n"
+            "* 1 FETCH (FLAGS (\\Seen In=20Progress Triage/Receipts))\r\n"
         );
         assert_eq!(fetch[1], "* 2 FETCH (FLAGS ())\r\n");
         assert_eq!(
-            session.handle_command("s SEARCH KEYWORD in_progress").await[0],
+            session
+                .handle_command("s SEARCH KEYWORD in=20progress")
+                .await[0],
             "* SEARCH 1\r\n"
         );
         assert_eq!(
             session
-                .handle_command("s UID SEARCH UNKEYWORD In_Progress")
+                .handle_command("s UID SEARCH UNKEYWORD In=20Progress")
                 .await[0],
             "* SEARCH 2\r\n"
         );
@@ -4707,7 +4740,9 @@ pub(crate) mod tests {
         updated.sets.push(work.id);
         store.refresh_mail_in_place(&updated).await;
         assert_eq!(
-            session.handle_command("s SEARCH KEYWORD in_progress").await[0],
+            session
+                .handle_command("s SEARCH KEYWORD in=20progress")
+                .await[0],
             "* SEARCH 1 2\r\n"
         );
 
@@ -4717,7 +4752,9 @@ pub(crate) mod tests {
             .iter()
             .any(|line| line == "* OK [PERMANENTFLAGS ()] Read-only\r\n"));
         assert_eq!(
-            session.handle_command("e STORE 1 +FLAGS In_Progress").await,
+            session
+                .handle_command("e STORE 1 +FLAGS In=20Progress")
+                .await,
             ["e NO Mailbox is read-only\r\n"]
         );
         assert!(backend.label_calls.lock().unwrap().is_empty());
