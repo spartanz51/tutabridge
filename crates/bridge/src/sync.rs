@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 use log::{debug, info, warn};
 use tokio::sync::{watch, RwLock};
 use tutasdk::entities::generated::tutanota::{Mail, MailDetails, TutanotaFile};
+use tutasdk::IdTupleGenerated;
 
 use crate::mail::{extract_body_text, header_message_id, mail_to_rfc2822, strip_html};
 use crate::store::{
     LocalStore, MailMetadata, FTS_BACKFILL_MARKER, FULL_METADATA_MARKER, SYNC_PROGRESS,
 };
-use crate::tuta::{FolderInfo, Listing, MailBackend};
+use crate::tuta::{FolderInfo, LabelInfo, Listing, MailBackend};
 
 const INTER_REQUEST_DELAY: Duration = Duration::from_millis(150);
 const INTER_FOLDER_DELAY: Duration = Duration::from_millis(300);
@@ -83,6 +84,9 @@ pub struct MailStore {
     uid_validity: std::sync::atomic::AtomicU32,
     /// The folder list (system + custom), for IMAP enumeration.
     folder_list: RwLock<Vec<FolderInfo>>,
+    labels: RwLock<Vec<LabelInfo>>,
+    /// Keep two IMAP sessions from computing replacements from the same old labels.
+    pub(crate) label_writer: tokio::sync::Mutex<()>,
     /// Bumped on list-membership changes (mail added/removed, folder list).
     /// IMAP sessions and the prefetch loop wake on this one.
     generation: watch::Sender<u64>,
@@ -109,6 +113,8 @@ impl MailStore {
             folders: RwLock::new(HashMap::new()),
             uid_validity: std::sync::atomic::AtomicU32::new(1),
             folder_list: RwLock::new(Vec::new()),
+            labels: RwLock::new(Vec::new()),
+            label_writer: tokio::sync::Mutex::new(()),
             generation: tx,
             details_generation: details_tx,
             gen_counter: std::sync::atomic::AtomicU64::new(0),
@@ -276,6 +282,63 @@ impl MailStore {
     /// The current folder list (system + custom).
     pub async fn list_folders(&self) -> Vec<FolderInfo> {
         self.folder_list.read().await.clone()
+    }
+
+    pub(crate) async fn labels(&self) -> Vec<LabelInfo> {
+        self.labels.read().await.clone()
+    }
+
+    pub(crate) async fn set_labels(&self, labels: Vec<LabelInfo>) {
+        *self.labels.write().await = labels;
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        *self.generation.borrow()
+    }
+
+    pub(crate) async fn mail_sets_in_folder(
+        &self,
+        folder_id: &str,
+    ) -> HashMap<u32, Vec<IdTupleGenerated>> {
+        self.folders
+            .read()
+            .await
+            .get(folder_id)
+            .into_iter()
+            .flat_map(|folder| &folder.mails)
+            .map(|mail| (mail.uid, mail.mail.sets.clone()))
+            .collect()
+    }
+
+    pub(crate) async fn update_mail_labels(
+        &self,
+        mails: &[IdTupleGenerated],
+        added: &[IdTupleGenerated],
+        removed: &[IdTupleGenerated],
+    ) {
+        let ids: HashSet<_> = mails
+            .iter()
+            .map(|id| (id.list_id.as_str(), id.element_id.as_str()))
+            .collect();
+        let mut folders = self.folders.write().await;
+        for mail in folders.values_mut().flat_map(|folder| &mut folder.mails) {
+            if !mail
+                .mail
+                ._id
+                .as_ref()
+                .is_some_and(|id| ids.contains(&(id.list_id.as_str(), id.element_id.as_str())))
+            {
+                continue;
+            }
+            mail.mail.sets.retain(|id| !removed.contains(id));
+            for id in added {
+                if !mail.mail.sets.contains(id) {
+                    mail.mail.sets.push(id.clone());
+                }
+            }
+        }
+        drop(folders);
+        self.bump_generation();
     }
 
     /// Look up a folder by its IMAP path (case-insensitive for INBOX).
@@ -568,8 +631,11 @@ pub async fn run_syncer(
     // gives it: without folders there is no mailbox to serve.
     let mut delay = Duration::ZERO;
     let (folders, folders_complete) = loop {
-        let error = match backend.folders_for_sync().await {
-            Ok(listing) if !listing.items.is_empty() => break (listing.items, listing.complete),
+        let error = match backend.mail_sets_for_sync().await {
+            Ok((listing, labels)) if !listing.items.is_empty() => {
+                store.set_labels(labels).await;
+                break (listing.items, listing.complete);
+            }
             Ok(_) => "no folder in it".to_string(),
             Err(e) => e,
         };

@@ -42,6 +42,8 @@ struct TestServer {
     fixtures: TestRestClient,
     move_status: u32,
     moves: Mutex<Vec<RestClientOptions>>,
+    labels: Mutex<Vec<RestClientOptions>>,
+    fail_label_after: Mutex<Option<usize>>,
     deletes: Mutex<Vec<RestClientOptions>>,
     fail_delete_after: Mutex<Option<usize>>,
     token_requests: Mutex<Vec<serde_json::Value>>,
@@ -105,6 +107,20 @@ impl RestClient for TestServer {
                 status: self.move_status,
                 headers: HashMap::new(),
                 body: Some(br#"{"1722":"0","1723":[]}"#.to_vec()),
+            });
+        }
+        if url.ends_with("/rest/tutanota/applylabelservice") && method == HttpMethod::POST {
+            let mut labels = self.labels.lock().unwrap();
+            labels.push(options);
+            let fail = self
+                .fail_label_after
+                .lock()
+                .unwrap()
+                .is_some_and(|n| labels.len() > n);
+            return Ok(RestResponse {
+                status: if fail { 500 } else { 200 },
+                headers: HashMap::new(),
+                body: None,
             });
         }
         if url.ends_with("/rest/storage/blobaccesstokenservice") {
@@ -215,6 +231,8 @@ async fn session_with_move_status(move_status: u32) -> Session {
         fixtures,
         move_status,
         moves: Mutex::new(vec![]),
+        labels: Mutex::new(vec![]),
+        fail_label_after: Mutex::new(None),
         deletes: Mutex::new(vec![]),
         fail_delete_after: Mutex::new(None),
         token_requests: Mutex::new(vec![]),
@@ -420,6 +438,57 @@ async fn moves_are_sent_in_batches_of_50_without_adjacent_duplicates() {
             serde_json::json!(["mail-list", format!("mail-{}", index * 50)])
         );
     }
+}
+
+#[tokio::test]
+async fn label_changes_are_posted_in_batches_of_50_per_mail_list() {
+    let session = session().await;
+    let label =
+        |name: &str| IdTupleGenerated::new(GeneratedId("sets".into()), GeneratedId(name.into()));
+    session
+        .ext
+        .apply_labels(
+            (0..51)
+                .map(mail_id)
+                .chain([IdTupleGenerated::new(
+                    GeneratedId("other-list".into()),
+                    GeneratedId("other-mail".into()),
+                )])
+                .collect(),
+            vec![label("added")],
+            vec![label("removed")],
+        )
+        .await
+        .unwrap();
+
+    let requests = session.server.labels.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (index, options) in requests.iter().enumerate() {
+        let data: serde_json::Value =
+            serde_json::from_slice(options.body.as_ref().unwrap()).unwrap();
+        assert_eq!(data["1507"], serde_json::json!([["sets", "added"]]));
+        assert_eq!(data["1508"], serde_json::json!([["sets", "removed"]]));
+        let mails = data["1506"].as_array().unwrap();
+        assert_eq!(mails.len(), if index == 0 { 50 } else { 1 });
+        if index == 2 {
+            assert_eq!(mails[0], serde_json::json!(["other-list", "other-mail"]));
+        } else {
+            assert!(mails.iter().all(|mail| mail[0] == "mail-list"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_label_batch_stops_the_later_ones() {
+    let session = session().await;
+    *session.server.fail_label_after.lock().unwrap() = Some(1);
+    let label = IdTupleGenerated::new(GeneratedId("sets".into()), GeneratedId("label".into()));
+    let result = session
+        .ext
+        .apply_labels((0..101).map(mail_id).collect(), vec![label], vec![])
+        .await;
+    assert!(result.is_err());
+    assert_eq!(session.server.labels.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

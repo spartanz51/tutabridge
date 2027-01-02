@@ -72,8 +72,7 @@ pub enum SearchKey {
     Recent,
     New,
     Old,
-    Keyword,
-    Unkeyword,
+    Keyword(String),
 
     // Header / string predicates (case-insensitive substring).
     Subject(String),
@@ -125,6 +124,7 @@ pub struct MsgView<'a> {
     pub unread: bool,
     pub deleted: bool,
     pub draft: bool,
+    pub keywords: Vec<&'a str>,
     pub size: u64,
 }
 
@@ -220,8 +220,10 @@ pub fn matches(key: &SearchKey, m: &MsgView, ctx: &SearchContext) -> bool {
         SearchKey::Recent => false,
         SearchKey::New => false, // RECENT && UNSEEN — we never flag \Recent
         SearchKey::Old => true,
-        SearchKey::Keyword => false,
-        SearchKey::Unkeyword => true,
+        SearchKey::Keyword(keyword) => m
+            .keywords
+            .iter()
+            .any(|flag| flag.eq_ignore_ascii_case(keyword)),
 
         SearchKey::Subject(s) => contains_ci(m.subject, s),
         SearchKey::From(s) => contains_ci(&m.from, s),
@@ -413,14 +415,10 @@ fn parse_atom_key(atom: &str, tokens: &[Token], i: &mut usize) -> SearchKey {
         "BCC" => str_key(tokens, i, SearchKey::Bcc),
         "BODY" => str_key(tokens, i, SearchKey::Body),
         "TEXT" => str_key(tokens, i, SearchKey::Text),
-        "KEYWORD" => {
-            let _ = next_arg(tokens, i);
-            SearchKey::Keyword
-        }
-        "UNKEYWORD" => {
-            let _ = next_arg(tokens, i);
-            SearchKey::Unkeyword
-        }
+        "KEYWORD" => str_key(tokens, i, SearchKey::Keyword),
+        "UNKEYWORD" => str_key(tokens, i, |keyword| {
+            SearchKey::Not(Box::new(SearchKey::Keyword(keyword)))
+        }),
         "HEADER" => {
             let name = next_arg(tokens, i).unwrap_or_default();
             let value = next_arg(tokens, i).unwrap_or_default();
@@ -569,6 +567,7 @@ mod tests {
             unread: true,
             deleted: false,
             draft: false,
+            keywords: Vec::new(),
             size: 5000,
         }
     }

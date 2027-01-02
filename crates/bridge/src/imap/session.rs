@@ -1,5 +1,7 @@
 use log::{debug, info};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tutasdk::entities::generated::tutanota::{Mail, MailAddress, TutanotaFile};
 use tutasdk::IdTupleGenerated;
@@ -15,7 +17,7 @@ use crate::mail::rfc2822::{
 };
 use crate::store::LocalStore;
 use crate::sync::{ImapDeletions, MailStore, StoredMail};
-use crate::tuta::{FolderInfo, MailBackend};
+use crate::tuta::{FolderInfo, LabelInfo, MailBackend};
 use crate::util::lock_recover;
 use tutabridge_tuta::folder_system::MailSetKind;
 
@@ -49,6 +51,7 @@ pub struct ImapSession {
     /// Selected with EXAMINE: CLOSE then removes nothing (RFC 3501 6.4.2).
     examined: bool,
     mails: Vec<CachedMail>,
+    label_membership_generation: Option<u64>,
     /// UIDs already reported as expunged by MOVE or EXPUNGE while the
     /// shared store waits for Tuta's removal event. Scoped to this SELECT.
     locally_expunged: std::collections::HashSet<u32>,
@@ -86,6 +89,7 @@ impl ImapSession {
             deletions: Arc::default(),
             examined: false,
             mails: Vec::new(),
+            label_membership_generation: None,
             locally_expunged: Default::default(),
             idle_tag: None,
             auth_tag: None,
@@ -283,7 +287,7 @@ impl ImapSession {
             "CLOSE" => self.cmd_close(&tag).await,
             "UNSELECT" => self.cmd_unselect(&tag),
             "EXPUNGE" => self.cmd_expunge(&tag).await,
-            "SEARCH" => self.cmd_search(&tag, args, false),
+            "SEARCH" => self.cmd_search(&tag, args, false).await,
             "STORE" => self.cmd_store(&tag, args, false).await,
             "MOVE" => self.cmd_move(&tag, args, false).await,
             "COPY" => self.cmd_copy(&tag, args, false).await,
@@ -580,10 +584,18 @@ impl ImapSession {
                     .map(|i| i + 1)
                     .unwrap_or(0);
 
+                let mut keywords = String::new();
+                for (_, keyword) in label_keywords(&self.store.labels().await) {
+                    keywords.push(' ');
+                    keywords.push_str(&keyword);
+                }
                 let permanent_flags = if examine {
                     "* OK [PERMANENTFLAGS ()] Read-only\r\n".to_string()
                 } else {
-                    "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] Limited\r\n".to_string()
+                    // Thunderbird stores no tags at all without `\*`.
+                    format!(
+                        "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted{keywords} \\*)] Limited\r\n"
+                    )
                 };
                 let done = if examine {
                     format!("{} OK [READ-ONLY] EXAMINE completed\r\n", tag)
@@ -593,7 +605,9 @@ impl ImapSession {
                 let mut resp = vec![
                     format!("* {} EXISTS\r\n", count),
                     "* 0 RECENT\r\n".to_string(),
-                    "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)\r\n".to_string(),
+                    format!(
+                        "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft{keywords})\r\n"
+                    ),
                     permanent_flags,
                     format!(
                         "* OK [UIDVALIDITY {}] UIDs valid\r\n",
@@ -661,6 +675,11 @@ impl ImapSession {
             return vec![format!("{} BAD Malformed BODY section\r\n", tag).into_bytes()];
         }
         let indices = self.resolve_sequence_set(&seq_set, uid_mode);
+        let keywords = if items.to_ascii_uppercase().contains("FLAGS") {
+            self.refresh_label_memberships().await
+        } else {
+            Vec::new()
+        };
 
         let mut responses = Vec::new();
 
@@ -779,6 +798,7 @@ impl ImapSession {
                 body.as_deref(),
                 deleted,
                 self.is_draft(&cached.mail),
+                &keywords,
             );
             responses.push(resp);
         }
@@ -795,13 +815,14 @@ impl ImapSession {
         responses
     }
 
-    fn cmd_search(&self, tag: &str, args: &str, uid_mode: bool) -> Vec<String> {
+    async fn cmd_search(&mut self, tag: &str, args: &str, uid_mode: bool) -> Vec<String> {
         if self.state != State::Selected {
             return vec![format!("{} NO No mailbox selected\r\n", tag)];
         }
 
         let query = search::parse(args);
         let ctx = self.resolve_body_search(&query);
+        let keywords = self.refresh_label_memberships().await;
         let deleted = lock_recover(&self.deletions.uids).clone();
 
         let ids: Vec<u32> = self
@@ -817,13 +838,14 @@ impl ImapSession {
                     ._id
                     .as_ref()
                     .and_then(|id| self.store.bodies().cached(&id.element_id.to_string()));
-                let view = Self::build_search_view(
+                let mut view = Self::build_search_view(
                     *i,
                     cached,
                     body.as_deref(),
                     deleted.contains(&cached.uid),
                     self.is_draft(&cached.mail),
                 );
+                view.keywords = mail_keywords(&cached.mail, &keywords).collect();
                 search::matches(&query, &view, &ctx)
             })
             .map(|(i, cached)| if uid_mode { cached.uid } else { (i + 1) as u32 })
@@ -895,6 +917,7 @@ impl ImapSession {
             unread: cached.mail.unread,
             deleted,
             draft,
+            keywords: Vec::new(),
             size,
         }
     }
@@ -931,6 +954,19 @@ impl ImapSession {
             return vec![format!("{tag} BAD Invalid {cmd} arguments\r\n")];
         };
         let indices = self.resolve_sequence_set(set, uid_mode);
+        let store = self.store.clone();
+        let changes_labels = flags.operation == StoreOperation::Replace
+            || flags
+                .keywords
+                .split_ascii_whitespace()
+                .any(|flag| !flag.starts_with('\\'));
+        let _label_writer =
+            if changes_labels && !indices.is_empty() && !store.labels().await.is_empty() {
+                Some(store.label_writer.lock().await)
+            } else {
+                None
+            };
+        let keywords = self.refresh_label_memberships().await;
         // Keep a simultaneous CLOSE or UID EXPUNGE from acting on a mark
         // while it is being cancelled. Other folders remain independent.
         let deletions = self.deletions.clone();
@@ -939,6 +975,18 @@ impl ImapSession {
         } else {
             None
         };
+        // A failed remote update must not leave a deletion armed.
+        if flags.deleted == Some(false) {
+            if let Err(e) = self.set_deleted(&indices, false) {
+                log::warn!("{cmd} failed: {e}");
+                return vec![format!("{tag} NO {cmd} failed\r\n")];
+            }
+        }
+        // Use the current mail IDs before a deletion mark can move them to Trash.
+        if let Err(e) = self.store_labels(&indices, &flags, &keywords).await {
+            log::warn!("Failed to apply labels on server: {e}");
+            return vec![format!("{tag} NO Could not apply labels\r\n")];
+        }
         if let Err(e) = self.store_flags(&indices, &flags).await {
             log::warn!("{cmd} failed: {e}");
             return vec![format!("{tag} NO {cmd} failed\r\n")];
@@ -954,7 +1002,12 @@ impl ImapSession {
                 } else {
                     String::new()
                 };
-                let flags = mail_flags(&m.mail, deleted.contains(&m.uid), self.is_draft(&m.mail));
+                let flags = mail_flags(
+                    &m.mail,
+                    deleted.contains(&m.uid),
+                    self.is_draft(&m.mail),
+                    &keywords,
+                );
                 responses.push(format!("* {} FETCH ({uid}{flags})\r\n", i + 1));
             }
         }
@@ -962,12 +1015,11 @@ impl ImapSession {
         responses
     }
 
-    async fn store_flags(&mut self, indices: &[usize], flags: &StoreFlags) -> Result<(), String> {
-        // Fail safe if changing \Seen fails: honour an unmark first and
-        // only add a new deletion mark after the remote operation succeeds.
-        if flags.deleted == Some(false) {
-            self.set_deleted(indices, false)?;
-        }
+    async fn store_flags(
+        &mut self,
+        indices: &[usize],
+        flags: &StoreFlags<'_>,
+    ) -> Result<(), String> {
         if let Some(seen) = flags.seen {
             let ids: Vec<_> = indices
                 .iter()
@@ -1097,6 +1149,88 @@ impl ImapSession {
         }
     }
 
+    async fn store_labels(
+        &mut self,
+        indices: &[usize],
+        flags: &StoreFlags<'_>,
+        keywords: &[(IdTupleGenerated, String)],
+    ) -> Result<(), String> {
+        let mut requested = Vec::new();
+        for flag in flags
+            .keywords
+            .split_ascii_whitespace()
+            .filter(|f| !f.starts_with('\\'))
+        {
+            if let Some((id, _)) = keywords
+                .iter()
+                .find(|(_, kw)| kw.eq_ignore_ascii_case(flag))
+            {
+                if !requested.contains(id) {
+                    requested.push(id.clone());
+                }
+            } else {
+                debug!("Ignoring unknown IMAP keyword {flag:?}");
+            }
+        }
+        let (added, removed) = match flags.operation {
+            StoreOperation::Add => (requested, Vec::new()),
+            StoreOperation::Remove => (Vec::new(), requested),
+            // Remove the labels any of these mails carries that were not
+            // asked for. Folder memberships are not labels, so they stay.
+            StoreOperation::Replace => {
+                let removed = keywords
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .filter(|id| !requested.contains(id))
+                    .filter(|id| {
+                        indices
+                            .iter()
+                            .any(|&i| self.mails[i].mail.sets.contains(id))
+                    })
+                    .collect();
+                (requested, removed)
+            }
+        };
+        if added.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        let mails: Vec<_> = indices
+            .iter()
+            .filter_map(|&i| self.mails[i].mail._id.clone())
+            .collect();
+        if mails.is_empty() {
+            return Ok(());
+        }
+
+        self.backend
+            .apply_labels(mails.clone(), added.clone(), removed.clone())
+            .await?;
+        self.store
+            .update_mail_labels(&mails, &added, &removed)
+            .await;
+        self.refresh_label_memberships().await;
+        Ok(())
+    }
+
+    async fn refresh_label_memberships(&mut self) -> Vec<(IdTupleGenerated, String)> {
+        let keywords = label_keywords(&self.store.labels().await);
+        let generation = self.store.generation();
+        if !keywords.is_empty() && self.label_membership_generation != Some(generation) {
+            if let Some(folder) = &self.selected_folder {
+                // Keep the selected sequence numbers; only refresh the label
+                // memberships of UIDs that are still in the shared store.
+                let mut memberships = self.store.mail_sets_in_folder(&folder.id).await;
+                for mail in &mut self.mails {
+                    if let Some(sets) = memberships.remove(&mail.uid) {
+                        mail.mail.sets = sets;
+                    }
+                }
+                self.label_membership_generation = Some(generation);
+            }
+        }
+        keywords
+    }
+
     async fn cmd_uid(&mut self, tag: &str, args: &str) -> Vec<Vec<u8>> {
         if self.state != State::Selected {
             return vec![format!("{} NO No mailbox selected\r\n", tag).into_bytes()];
@@ -1108,7 +1242,7 @@ impl ImapSession {
 
         let responses = match subcmd.as_str() {
             "FETCH" => return self.cmd_fetch(tag, subargs, true).await,
-            "SEARCH" => self.cmd_search(tag, subargs, true),
+            "SEARCH" => self.cmd_search(tag, subargs, true).await,
             "STORE" => self.cmd_store(tag, subargs, true).await,
             "MOVE" => self.cmd_move(tag, subargs, true).await,
             "COPY" => self.cmd_copy(tag, subargs, true).await,
@@ -1392,6 +1526,7 @@ impl ImapSession {
 
     fn replace_mails(&mut self, mut stored: Vec<crate::sync::StoredMail>) {
         self.mails.clear();
+        self.label_membership_generation = None;
         // UIDs are stable and assigned by the store; sort ascending so message
         // sequence order matches UID order, as IMAP clients expect.
         stored.sort_by_key(|m| m.uid);
@@ -1504,7 +1639,12 @@ fn fetch_items_use_content(items: &str) -> bool {
     u.contains("BODY") || u.contains("RFC822") || u.contains("ENVELOPE")
 }
 
-fn mail_flags(mail: &Mail, deleted: bool, draft: bool) -> String {
+fn mail_flags(
+    mail: &Mail,
+    deleted: bool,
+    draft: bool,
+    keywords: &[(IdTupleGenerated, String)],
+) -> String {
     let mut flags = Vec::new();
     if !mail.unread {
         flags.push("\\Seen");
@@ -1515,13 +1655,25 @@ fn mail_flags(mail: &Mail, deleted: bool, draft: bool) -> String {
     if draft {
         flags.push("\\Draft");
     }
+    flags.extend(mail_keywords(mail, keywords));
     format!("FLAGS ({})", flags.join(" "))
+}
+
+fn mail_keywords<'a>(
+    mail: &'a Mail,
+    keywords: &'a [(IdTupleGenerated, String)],
+) -> impl Iterator<Item = &'a str> {
+    keywords
+        .iter()
+        .filter(|(id, _)| mail.sets.contains(id))
+        .map(|(_, keyword)| keyword.as_str())
 }
 
 /// `body` is the message's cached body when available. Items answered from the
 /// rendered message fall back to a placeholder rendering (real headers from
 /// metadata, stub body) when it is not, which is what unloaded messages have
 /// always returned.
+#[allow(clippy::too_many_arguments)]
 fn build_fetch_response(
     seq: usize,
     cached: &CachedMail,
@@ -1530,6 +1682,7 @@ fn build_fetch_response(
     body: Option<&crate::body_cache::BodyEntry>,
     deleted: bool,
     draft: bool,
+    keywords: &[(IdTupleGenerated, String)],
 ) -> Vec<u8> {
     let items_upper = items.to_ascii_uppercase();
     let mut parts = Vec::new();
@@ -1548,7 +1701,7 @@ fn build_fetch_response(
     }
 
     if items_upper.contains("FLAGS") {
-        parts.push(mail_flags(&cached.mail, deleted, draft));
+        parts.push(mail_flags(&cached.mail, deleted, draft, keywords));
     }
 
     if items_upper.contains("INTERNALDATE") {
@@ -1857,23 +2010,34 @@ fn parse_fetch_args(args: &str) -> (String, String) {
 }
 
 #[derive(Debug, PartialEq)]
-struct StoreFlags {
+enum StoreOperation {
+    Replace,
+    Add,
+    Remove,
+}
+
+#[derive(Debug, PartialEq)]
+struct StoreFlags<'a> {
     seen: Option<bool>,
     deleted: Option<bool>,
     silent: bool,
+    operation: StoreOperation,
+    keywords: &'a str,
 }
 
-fn parse_store_args(args: &str) -> Option<(&str, StoreFlags)> {
+fn parse_store_args(args: &str) -> Option<(&str, StoreFlags<'_>)> {
     let (set, rest) = args.trim().split_once(' ')?;
     if !is_sequence_set(set) {
         return None;
     }
     let (item, flags) = rest.trim_start().split_once(' ')?;
     let item = item.to_ascii_uppercase();
-    let op = item.strip_suffix(".SILENT").unwrap_or(&item);
-    if !matches!(op, "FLAGS" | "+FLAGS" | "-FLAGS") {
-        return None;
-    }
+    let operation = match item.strip_suffix(".SILENT").unwrap_or(&item) {
+        "FLAGS" => StoreOperation::Replace,
+        "+FLAGS" => StoreOperation::Add,
+        "-FLAGS" => StoreOperation::Remove,
+        _ => return None,
+    };
     let flags = flags.trim();
     let flags = match flags.strip_prefix('(') {
         Some(list) => list.strip_suffix(')')?,
@@ -1887,10 +2051,10 @@ fn parse_store_args(args: &str) -> Option<(&str, StoreFlags)> {
         let present = flags
             .split_ascii_whitespace()
             .any(|f| f.eq_ignore_ascii_case(name));
-        match op {
-            "FLAGS" => Some(present),
-            "+FLAGS" => present.then_some(true),
-            _ => present.then_some(false),
+        match operation {
+            StoreOperation::Replace => Some(present),
+            StoreOperation::Add => present.then_some(true),
+            StoreOperation::Remove => present.then_some(false),
         }
     };
     Some((
@@ -1899,8 +2063,57 @@ fn parse_store_args(args: &str) -> Option<(&str, StoreFlags)> {
             seen: change(r"\Seen"),
             deleted: change(r"\Deleted"),
             silent: item.ends_with(".SILENT"),
+            operation,
+            keywords: flags,
         },
     ))
+}
+
+/// The keyword Thunderbird gives a tag of this name (`nsMsgTagService::AddTag`),
+/// so a label matches its tag. Thunderbird lowercases it; keywords ignore case.
+fn label_keyword(name: &str) -> String {
+    let mut keyword = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_graphic() && !b"=()[]{}%*\"\\<>;&".contains(&byte) {
+            keyword.push(byte as char);
+        } else {
+            keyword.push_str(&format!("={byte:02x}"));
+        }
+    }
+    // Thunderbird replaces a longer key with a hash of the name.
+    if keyword.len() > 50 {
+        return format!("&x-moz-{}", hex::encode(&Sha256::digest(name)[..16]));
+    }
+    keyword
+}
+
+fn label_keywords(labels: &[LabelInfo]) -> Vec<(IdTupleGenerated, String)> {
+    let mut keywords: Vec<_> = labels
+        .iter()
+        .map(|label| (label.id.clone(), label_keyword(&label.name)))
+        .filter(|(_, keyword)| !keyword.is_empty())
+        .collect();
+    keywords.sort_by(|(a, _), (b, _)| a.element_id.as_str().cmp(b.element_id.as_str()));
+
+    // Reserve every unsuffixed keyword so a collision can't take a name
+    // that already belongs to another label.
+    let mut used: HashSet<_> = keywords
+        .iter()
+        .map(|(_, kw)| kw.to_ascii_lowercase())
+        .collect();
+    let mut seen = HashSet::new();
+    for (_, keyword) in &mut keywords {
+        if !seen.insert(keyword.to_ascii_lowercase()) {
+            for suffix in 2.. {
+                let candidate = format!("{keyword}_{suffix}");
+                if used.insert(candidate.to_ascii_lowercase()) {
+                    *keyword = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    keywords
 }
 
 /// The octets of one BODY section, `None` for a section that cannot be
@@ -2153,7 +2366,14 @@ pub(crate) mod tests {
         body: Option<&crate::body_cache::BodyEntry>,
     ) -> String {
         String::from_utf8(super::build_fetch_response(
-            seq, cached, items, uid_mode, body, false, false,
+            seq,
+            cached,
+            items,
+            uid_mode,
+            body,
+            false,
+            false,
+            &[],
         ))
         .expect("text response")
     }
@@ -2878,8 +3098,16 @@ pub(crate) mod tests {
             (1, usize::MAX, &b"\xc3\xa9z"[..]),
         ] {
             let request = format!("BODY.PEEK[TEXT]<{start}.{count}>");
-            let response =
-                super::build_fetch_response(1, &cached, &request, false, Some(&body), false, false);
+            let response = super::build_fetch_response(
+                1,
+                &cached,
+                &request,
+                false,
+                Some(&body),
+                false,
+                false,
+                &[],
+            );
             let mut expected =
                 format!("* 1 FETCH (BODY[TEXT]<{start}> {{{}}}\r\n", bytes.len()).into_bytes();
             expected.extend_from_slice(bytes);
@@ -3182,6 +3410,12 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use tutasdk::entities::generated::tutanota::{Body, Recipients};
 
+    type LabelCall = (
+        Vec<IdTupleGenerated>,
+        Vec<IdTupleGenerated>,
+        Vec<IdTupleGenerated>,
+    );
+
     struct MockBackend {
         mails: Mutex<Vec<Mail>>,
         details: Mutex<std::collections::HashMap<String, MailDetails>>,
@@ -3192,6 +3426,8 @@ pub(crate) mod tests {
         unread_calls: Mutex<Vec<(Vec<IdTupleGenerated>, bool)>>,
         sent: Mutex<Vec<ParsedMessage>>,
         moved: Mutex<Vec<(Vec<IdTupleGenerated>, String)>>,
+        label_calls: Mutex<Vec<LabelCall>>,
+        fail_labels: Mutex<bool>,
         fail_details: Mutex<bool>,
         attachment_failure: Mutex<u8>,
         details_calls: Mutex<usize>,
@@ -3212,6 +3448,8 @@ pub(crate) mod tests {
                 unread_calls: Mutex::new(Vec::new()),
                 sent: Mutex::new(Vec::new()),
                 moved: Mutex::new(Vec::new()),
+                label_calls: Mutex::new(Vec::new()),
+                fail_labels: Mutex::new(false),
                 fail_details: Mutex::new(false),
                 attachment_failure: Mutex::new(0),
                 details_calls: Mutex::new(0),
@@ -4092,6 +4330,21 @@ pub(crate) mod tests {
                 .push((mail_ids, target.id.clone()));
             Ok(())
         }
+        async fn apply_labels(
+            &self,
+            mails: Vec<IdTupleGenerated>,
+            added: Vec<IdTupleGenerated>,
+            removed: Vec<IdTupleGenerated>,
+        ) -> Result<(), String> {
+            self.label_calls
+                .lock()
+                .unwrap()
+                .push((mails, added, removed));
+            if *self.fail_labels.lock().unwrap() {
+                return Err("server unavailable".into());
+            }
+            Ok(())
+        }
         async fn send_mail(&self, msg: &ParsedMessage) -> Result<(), String> {
             self.sent.lock().unwrap().push(msg.clone());
             Ok(())
@@ -4249,7 +4502,7 @@ pub(crate) mod tests {
         assert!(resp.iter().any(|r| r.contains("UIDNEXT")));
         assert!(resp
             .iter()
-            .any(|r| r.contains("[PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)]")));
+            .any(|r| r.contains("[PERMANENTFLAGS (\\Seen \\Flagged \\Deleted \\*)]")));
         assert!(resp.last().unwrap().contains("OK"));
 
         // FETCH FLAGS
@@ -4372,6 +4625,268 @@ pub(crate) mod tests {
         // Verify local state updated
         let resp = session.handle_command("A004 FETCH 1 (FLAGS)").await;
         assert!(resp[0].contains("\\Seen"));
+    }
+
+    fn label(id: &str, name: &str) -> LabelInfo {
+        LabelInfo {
+            id: IdTupleGenerated::new(test_id("folders"), test_id(id)),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn label_names_map_to_imap_atoms() {
+        for (name, keyword) in [
+            ("Work", "Work"),
+            ("Triage/Receipts", "Triage/Receipts"),
+            ("In Progress", "In=20Progress"),
+            ("In_Progress", "In_Progress"),
+            ("(\"work\")", "=28=22work=22=29"),
+            ("café🙂", "caf=c3=a9=f0=9f=99=82"),
+            ("\t{}%*\\[]\x7f", "=09=7b=7d=25=2a=5c=5b=5d=7f"),
+            ("a=b<c>;&", "a=3db=3cc=3e=3b=26"),
+            ("", ""),
+        ] {
+            assert_eq!(label_keyword(name), keyword);
+        }
+    }
+
+    #[test]
+    fn long_label_names_map_to_a_hash() {
+        let longest = "a".repeat(50);
+        assert_eq!(label_keyword(&longest), longest);
+        assert_eq!(
+            label_keyword(&"a".repeat(51)),
+            "&x-moz-bfc5fe0e360152ca98c50fab4ed7e307"
+        );
+        // 9 letters, 54 characters once encoded.
+        assert_eq!(
+            label_keyword("Квитанции"),
+            "&x-moz-55d2378694a86a9c5771fbea36653f13"
+        );
+    }
+
+    #[test]
+    fn deleting_a_label_keeps_the_keywords_of_the_others() {
+        let labels = [label("a", "Отчёт"), label("b", "Архив")];
+        let before = label_keywords(&labels);
+        assert_eq!(label_keywords(&labels[1..]), before[1..]);
+    }
+
+    #[test]
+    fn label_keyword_collisions_are_resolved_by_id_and_ignore_case() {
+        let labels = [
+            label("d", "Work_2"),
+            label("c", "WORK"),
+            label("b", "work"),
+            label("a", "Work"),
+            label("e", ""),
+            label("f", "In Progress"),
+            label("g", "In_Progress"),
+        ];
+        let pairs = label_keywords(&labels);
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|(id, name)| (id.element_id.as_str(), name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("a", "Work"),
+                ("b", "work_3"),
+                ("c", "WORK_4"),
+                ("d", "Work_2"),
+                ("f", "In=20Progress"),
+                ("g", "In_Progress"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn select_examine_and_fetch_show_label_keywords() {
+        let work = label("a", "In Progress");
+        let receipts = label("b", "Triage/Receipts");
+        let mut labelled = make_mail("m1", "Labelled", false);
+        labelled.sets = vec![receipts.id.clone(), label("inbox", "").id, work.id.clone()];
+        let backend = Arc::new(MockBackend::with_mails(vec![
+            labelled,
+            make_mail("m2", "Unlabelled", true),
+        ]));
+        let (store, mut session) = make_session(backend.clone()).await;
+        store.set_labels(vec![receipts, work.clone()]).await;
+        session.handle_command("a LOGIN user pass").await;
+
+        let flags = "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft In=20Progress Triage/Receipts)\r\n";
+        let select = session.handle_command("b SELECT INBOX").await;
+        assert!(select.iter().any(|line| line == flags));
+        assert!(select.iter().any(|line| line == "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted In=20Progress Triage/Receipts \\*)] Limited\r\n"));
+        let fetch = session.handle_command("c FETCH 1:2 FLAGS").await;
+        assert_eq!(
+            fetch[0],
+            "* 1 FETCH (FLAGS (\\Seen In=20Progress Triage/Receipts))\r\n"
+        );
+        assert_eq!(fetch[1], "* 2 FETCH (FLAGS ())\r\n");
+        assert_eq!(
+            session
+                .handle_command("s SEARCH KEYWORD in=20progress")
+                .await[0],
+            "* SEARCH 1\r\n"
+        );
+        assert_eq!(
+            session
+                .handle_command("s UID SEARCH UNKEYWORD In=20Progress")
+                .await[0],
+            "* SEARCH 2\r\n"
+        );
+        let mut updated = make_mail("m2", "Unlabelled", true);
+        updated.sets.push(work.id);
+        store.refresh_mail_in_place(&updated).await;
+        assert_eq!(
+            session
+                .handle_command("s SEARCH KEYWORD in=20progress")
+                .await[0],
+            "* SEARCH 1 2\r\n"
+        );
+
+        let examine = session.handle_command("d EXAMINE INBOX").await;
+        assert!(examine.iter().any(|line| line == flags));
+        assert!(examine
+            .iter()
+            .any(|line| line == "* OK [PERMANENTFLAGS ()] Read-only\r\n"));
+        assert_eq!(
+            session
+                .handle_command("e STORE 1 +FLAGS In=20Progress")
+                .await,
+            ["e NO Mailbox is read-only\r\n"]
+        );
+        assert!(backend.label_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn store_adds_removes_and_replaces_labels_in_one_call_per_command() {
+        let work = label("a", "Work");
+        let triage = label("b", "Triage/Receipts");
+        let later = label("c", "Later");
+        let inbox = label("inbox", "").id;
+        let mut first = make_mail("m1", "First", true);
+        first.sets = vec![inbox.clone(), work.id.clone()];
+        let second = make_mail("m2", "Second", true);
+        let m1 = first._id.clone().unwrap();
+        let m2 = second._id.clone().unwrap();
+        let backend = Arc::new(MockBackend::with_mails(vec![first, second]));
+        let (store, mut session) = make_session(backend.clone()).await;
+        store
+            .set_labels(vec![work.clone(), triage.clone(), later.clone()])
+            .await;
+        session.handle_command("a LOGIN user pass").await;
+        session.handle_command("b SELECT INBOX").await;
+
+        assert_eq!(
+            session
+                .handle_command("c STORE 1:2 +FLAGS (triage/RECEIPTS $Junk)")
+                .await,
+            [
+                "* 1 FETCH (FLAGS (Work Triage/Receipts))\r\n",
+                "* 2 FETCH (FLAGS (Triage/Receipts))\r\n",
+                "c OK STORE completed\r\n",
+            ]
+        );
+        let fetch = session.handle_command("d FETCH 1:2 FLAGS").await;
+        assert_eq!(fetch[0], "* 1 FETCH (FLAGS (Work Triage/Receipts))\r\n");
+        assert_eq!(fetch[1], "* 2 FETCH (FLAGS (Triage/Receipts))\r\n");
+        let mut other = ImapSession::new(store.clone(), backend.clone(), None, None);
+        other.handle_command("a LOGIN user pass").await;
+        other.handle_command("b SELECT INBOX").await;
+        assert_eq!(
+            session
+                .handle_command("e UID STORE 1 -FLAGS.SILENT work")
+                .await,
+            ["e OK UID STORE completed\r\n"]
+        );
+        assert_eq!(
+            session.handle_command("f FETCH 1 FLAGS").await[0],
+            "* 1 FETCH (FLAGS (Triage/Receipts))\r\n"
+        );
+        assert_eq!(
+            other.handle_command("f FETCH 1 FLAGS").await[0],
+            "* 1 FETCH (FLAGS (Triage/Receipts))\r\n"
+        );
+
+        // Replace two different starting sets with the same label set.
+        assert_eq!(
+            session
+                .handle_command(r"g STORE 2 +FLAGS (\Seen Work)")
+                .await,
+            [
+                "* 2 FETCH (FLAGS (\\Seen Work Triage/Receipts))\r\n",
+                "g OK STORE completed\r\n",
+            ]
+        );
+        assert_eq!(
+            session
+                .handle_command("h UID STORE 1:2 FLAGS.SILENT (Later $NotJunk)")
+                .await,
+            ["h OK UID STORE completed\r\n"]
+        );
+        let fetch = session.handle_command("i FETCH 1:2 FLAGS").await;
+        assert_eq!(fetch[0], "* 1 FETCH (FLAGS (Later))\r\n");
+        assert_eq!(fetch[1], "* 2 FETCH (FLAGS (Later))\r\n");
+        assert_eq!(session.mails[0].mail.sets, [inbox, later.id.clone()]);
+
+        assert_eq!(
+            session
+                .handle_command("j STORE 1 +FLAGS.SILENT ($label1)")
+                .await,
+            ["j OK STORE completed\r\n"]
+        );
+        assert_eq!(
+            session.handle_command("k STORE 1 FLAGS.SILENT ()").await,
+            ["k OK STORE completed\r\n"]
+        );
+        assert_eq!(
+            session.handle_command("l FETCH 1 FLAGS").await[0],
+            "* 1 FETCH (FLAGS ())\r\n"
+        );
+        assert_eq!(
+            *backend.label_calls.lock().unwrap(),
+            [
+                (
+                    vec![m1.clone(), m2.clone()],
+                    vec![triage.id.clone()],
+                    vec![]
+                ),
+                (vec![m1.clone()], vec![], vec![work.id.clone()]),
+                (vec![m2.clone()], vec![work.id.clone()], vec![]),
+                (
+                    vec![m1.clone(), m2],
+                    vec![later.id.clone()],
+                    vec![work.id.clone(), triage.id.clone()]
+                ),
+                (vec![m1], vec![], vec![later.id]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_label_store_returns_no_without_marking_mail_deleted() {
+        let work = label("a", "Work");
+        let mut mail = make_mail("m1", "First", true);
+        mail.sets.push(work.id.clone());
+        let backend = Arc::new(MockBackend::with_mails(vec![mail]));
+        *backend.fail_labels.lock().unwrap() = true;
+        let (store, mut session) = make_session(backend.clone()).await;
+        store.set_labels(vec![work]).await;
+        session.handle_command("a LOGIN user pass").await;
+        session.handle_command("b SELECT INBOX").await;
+        assert_eq!(
+            session.handle_command("c STORE 1 FLAGS (\\Deleted)").await,
+            ["c NO Could not apply labels\r\n"]
+        );
+        assert_eq!(
+            session.handle_command("d FETCH 1 FLAGS").await[0],
+            "* 1 FETCH (FLAGS (Work))\r\n"
+        );
+        assert_eq!(backend.label_calls.lock().unwrap().len(), 1);
+        assert!(backend.trashed.lock().unwrap().is_empty());
     }
 
     /// Expunging in Trash or Spam deletes for real: trashing a mail that is
@@ -5647,6 +6162,32 @@ pub(crate) mod tests {
             s.handle_command("e UID FETCH 7 FLAGS").await[0],
             "* 1 FETCH (UID 7 FLAGS ())\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_label_replacement_still_cancels_a_permanent_delete() {
+        let backend = Arc::new(MockBackend::new());
+        let mut session = inbox_and_trash(backend.clone()).await;
+        let work = label("a", "Work");
+        let mut mail = stored_mail("m", 7, false);
+        mail.mail.sets.push(work.id.clone());
+        session.store.set_labels(vec![work]).await;
+        session.store.set_folder("trash", vec![mail]).await;
+        session.handle_command("a SELECT Trash").await;
+        session
+            .handle_command(r"b UID STORE 7 +FLAGS.SILENT (\Deleted)")
+            .await;
+
+        *backend.fail_labels.lock().unwrap() = true;
+        assert_eq!(
+            session.handle_command(r"c UID STORE 7 FLAGS (\Seen)").await,
+            ["c NO Could not apply labels\r\n"]
+        );
+        assert_eq!(
+            session.handle_command("d UID EXPUNGE 7").await,
+            ["d OK UID EXPUNGE completed\r\n"]
+        );
+        assert!(backend.deleted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
