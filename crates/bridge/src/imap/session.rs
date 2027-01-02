@@ -592,8 +592,9 @@ impl ImapSession {
                 let permanent_flags = if examine {
                     "* OK [PERMANENTFLAGS ()] Read-only\r\n".to_string()
                 } else {
+                    // Thunderbird stores no tags at all without `\*`.
                     format!(
-                        "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted{keywords})] Limited\r\n"
+                        "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted{keywords} \\*)] Limited\r\n"
                     )
                 };
                 let done = if examine {
@@ -4501,7 +4502,7 @@ pub(crate) mod tests {
         assert!(resp.iter().any(|r| r.contains("UIDNEXT")));
         assert!(resp
             .iter()
-            .any(|r| r.contains("[PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)]")));
+            .any(|r| r.contains("[PERMANENTFLAGS (\\Seen \\Flagged \\Deleted \\*)]")));
         assert!(resp.last().unwrap().contains("OK"));
 
         // FETCH FLAGS
@@ -4717,7 +4718,7 @@ pub(crate) mod tests {
         let flags = "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft In=20Progress Triage/Receipts)\r\n";
         let select = session.handle_command("b SELECT INBOX").await;
         assert!(select.iter().any(|line| line == flags));
-        assert!(select.iter().any(|line| line == "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted In=20Progress Triage/Receipts)] Limited\r\n"));
+        assert!(select.iter().any(|line| line == "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted In=20Progress Triage/Receipts \\*)] Limited\r\n"));
         let fetch = session.handle_command("c FETCH 1:2 FLAGS").await;
         assert_eq!(
             fetch[0],
